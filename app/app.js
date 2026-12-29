@@ -704,7 +704,6 @@ function toggleDrawer(closed = !drawer.hidden, persist = true) {
     clearFocus()
   }
   drawer.hidden = closed
-  divider.classList.toggle('closed', closed)
   rememberView()
 }
 const labels = { valid: '成立', weak: '弱假设', doubt: '存疑', refuted: '证伪' }
@@ -2290,7 +2289,8 @@ document.onkeydown = (e) => {
   if (
     e.isComposing ||
     editing ||
-    (library.contains(e.target) && !(e.ctrlKey && e.key === 'p'))
+    (library.contains(e.target) &&
+      !((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'p'))
   )
     return
   const k = e.key.toLowerCase(),
@@ -2394,6 +2394,8 @@ let libraryButton,
   entries = [],
   listing = 0
 const icons = {
+  search: 'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0 M15 15l6 6',
+  document: 'M5 2h9l5 5v15H5z M14 2v6h5 M9 12h6 M9 16h5',
   folder: 'M2 6V4h7l2 2h11v14H2z M2 10h20',
   edit: 'M4 16 16 4l4 4-12 12H4z M14 6l4 4',
   trash: 'M3 6h18 M9 6V3h6v3 M6 6l1 15h10l1-15 M10 10v7 M14 10v7',
@@ -2402,11 +2404,15 @@ function icon(parent, key, label, fn) {
   const b = button(parent, '', fn, key)
   b.title = label
   b.setAttribute('aria-label', label)
-  b.innerHTML =
+  b.innerHTML = iconMarkup(key)
+  return b
+}
+function iconMarkup(key) {
+  return (
     '<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"><path d="' +
     icons[key] +
     '"/></svg>'
-  return b
+  )
 }
 function updateLibraryTitle() {
   libraryButton.querySelector('span').textContent =
@@ -2488,11 +2494,15 @@ function drawList() {
     groups.get(n.folder).push(n)
   }
   for (const [folder, items] of groups) {
-    if (folder || groups.size > 1)
-      add(list, 'div', 'folder-label', folder || '根目录')
+    const group = folder ? add(list, 'div', 'note-group') : list
+    if (folder) {
+      const label = add(group, 'div', 'folder-label')
+      label.innerHTML = iconMarkup('folder')
+      add(label, 'span', '', folder)
+    }
     for (const n of items) {
       const row = add(
-        list,
+        group,
         'div',
         'note-row' + (n.name === name ? ' current' : ''),
       )
@@ -2509,6 +2519,7 @@ function drawList() {
           }),
         'note-link',
       )
+      open.insertAdjacentHTML('afterbegin', iconMarkup('document'))
       open.title = n.name + '.md\n' + n.preview
       if (io.editor && n.name === name) continue
       icon(row, 'edit', '重命名', () => editName(row, n.name))
@@ -2557,6 +2568,7 @@ async function initLibrary() {
   add(libraryButton, 'span')
   updateLibraryTitle()
   libraryButton.setAttribute('aria-expanded', 'false')
+  search.insertAdjacentHTML('beforebegin', iconMarkup('search'))
   search.oninput = drawList
   $('#new-note').onclick = () => {
     drawList()

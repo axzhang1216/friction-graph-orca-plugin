@@ -39,6 +39,8 @@
     inset 0 0.5px 0 rgba(255, 255, 255, 0.85);
   --shadow-satellite:
     0 1px 3px rgba(29, 29, 31, 0.07), 0 2px 6px rgba(29, 29, 31, 0.04);
+  --tray-gap: 8px;
+  --r-control: 6px;
   --r-node: 12px;
   --r-float: 14px;
   --r-pill: 999px;
@@ -74,7 +76,7 @@ body {
   height: 100vh;
   overflow: hidden;
   color: var(--ink);
-  background: var(--canvas);
+  background: var(--surface-sunk);
   font: 400 var(--node)/1.5 var(--font);
   user-select: none;
 }
@@ -85,6 +87,14 @@ main,
 }
 main {
   flex: 1;
+  min-width: 0;
+  margin: var(--tray-gap);
+  border-radius: var(--r-float);
+  background: var(--canvas);
+  box-shadow: 0 0 0 1px var(--hairline), var(--shadow-satellite);
+}
+body:not(.no-note) #divider + main {
+  margin-left: 0;
 }
 #drawer {
   width: 36%;
@@ -92,15 +102,18 @@ main {
   background: var(--surface-sunk);
 }
 #divider {
-  width: 4px;
+  flex: none;
+  width: var(--tray-gap);
   cursor: col-resize;
-  border-left: 1px solid var(--hairline);
+  display: grid;
+  place-items: center;
 }
-#divider.closed {
-  border-color: transparent;
-}
-#divider:hover {
-  border-color: var(--hairline-strong);
+#divider:hover::after {
+  content: '';
+  width: 2px;
+  height: 40px;
+  border-radius: var(--r-pill);
+  background: var(--hairline-strong);
 }
 textarea,
 input,
@@ -1048,10 +1061,10 @@ main {
   backdrop-filter: var(--glass);
   box-shadow: var(--shadow-float);
   border: 1px solid var(--hairline);
-  border-radius: var(--r-pill);
+  border-radius: calc(var(--r-asset) + 5px);
 }
 .state-bar button {
-  border-radius: var(--r-pill);
+  border-radius: var(--r-asset);
   padding: 7px 10px;
 }
 .state-bar [aria-pressed='true'] {
@@ -1234,7 +1247,6 @@ body.desktop {
   --dot: color-mix(in srgb, var(--ink) 12%, transparent);
   --font: var(--orca-font-sans, system-ui), sans-serif;
   color: var(--ink);
-  background: var(--canvas);
   padding-top: 42px;
 }
 html.dark body[data-orca] {
@@ -1257,8 +1269,7 @@ html.dark body[data-orca] {
   inset: 0 0 auto;
   display: flex;
   height: 42px;
-  background: var(--surface);
-  border-bottom: 1px solid var(--hairline);
+  background: var(--surface-sunk);
   align-items: center;
   gap: 4px;
   padding: 4px 8px;
@@ -1309,6 +1320,12 @@ body[data-orca] .note-search {
   max-width: 100%;
 }
 @media (max-width: 719px) {
+  body[data-orca] {
+    --tray-gap: 3px;
+  }
+  body[data-orca] #divider + main {
+    margin-left: var(--tray-gap);
+  }
   body:is([data-orca], .desktop) #drawer,
   body:is([data-orca], .desktop) #outline {
     position: absolute;
@@ -1372,24 +1389,26 @@ body[data-orca] .note-search {
   max-width: min(210px, 35vw);
   background: var(--surface-glass);
   backdrop-filter: var(--glass);
-  border-radius: 8px;
+  border-radius: var(--r-asset);
   color: var(--ink);
-  font-size: 13px;
+  font-size: var(--small);
 }
 .folder svg {
   flex: none;
 }
 .folder span,
 .note-link,
-.folder-label,
+.folder-label span,
 .vault-dir span {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .desktop .host-bar {
-  background: var(--canvas);
-  padding-right: 156px;
+  padding-right: max(
+    156px,
+    calc(100vw - env(titlebar-area-width, 100vw) + 12px)
+  );
   app-region: drag;
 }
 .desktop .host-bar button {
@@ -1401,8 +1420,7 @@ body[data-orca] .note-search {
   width: min(248px, 100vw);
   flex: none;
   background: var(--surface-sunk);
-  border-right: 1px solid var(--hairline);
-  padding: 12px;
+  padding: 8px 12px 12px;
   font-size: 13px;
   gap: 8px;
 }
@@ -1421,7 +1439,19 @@ body:not([data-orca], .desktop) #library {
   min-width: 0;
   flex: 1;
   background: var(--surface-glass);
-  border-radius: 6px;
+  border-radius: var(--r-control);
+}
+.library-tools {
+  position: relative;
+}
+.library-tools svg {
+  position: absolute;
+  left: 6px;
+  color: var(--ink-2);
+  pointer-events: none;
+}
+#library input[type='search'] {
+  padding-left: 30px;
 }
 #library :focus-visible,
 .folder:focus-visible {
@@ -1431,16 +1461,61 @@ body:not([data-orca], .desktop) #library {
   flex: 1;
   overflow: auto;
   scrollbar-width: thin;
+  padding: 2px 6px;
 }
 .folder-label,
 #library-status {
-  padding: 6px;
   color: var(--ink-2);
-  font-size: 12px;
+  font-size: var(--micro);
+}
+.folder-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  font-weight: 500;
+}
+.folder-label svg {
+  flex: none;
 }
 .note-row {
+  position: relative;
+  margin-inline: -6px;
+  padding-inline: 6px;
   height: 34px;
-  border-radius: 6px;
+  border-radius: var(--r-asset);
+}
+#library .note-link {
+  padding-inline: 0;
+  font-weight: 400;
+}
+.note-link svg {
+  vertical-align: middle;
+  margin-right: 8px;
+  color: var(--ink-2);
+}
+.note-group .note-row {
+  padding-left: 30px;
+}
+/* Folder center sits 6px + half an icon from the row edge. */
+.note-group .note-row::before,
+.note-group .note-row:not(:last-child)::after {
+  content: '';
+  position: absolute;
+  left: 14px;
+  top: 0;
+  width: 12px;
+  bottom: 50%;
+  border-left: 1px solid var(--hairline-strong);
+  pointer-events: none;
+}
+.note-group .note-row::before {
+  border-bottom: 1px solid var(--hairline-strong);
+  border-bottom-left-radius: var(--r-control);
+}
+.note-group .note-row:not(:last-child)::after {
+  top: calc(50% - var(--r-control));
+  bottom: 0;
 }
 .note-row:hover,
 .note-row.current {
@@ -1450,6 +1525,9 @@ body:not([data-orca], .desktop) #library {
   padding: 6px;
   text-align: left;
   cursor: pointer;
+}
+#library .note-link:hover {
+  background: transparent;
 }
 #library button:hover {
   color: var(--focus);

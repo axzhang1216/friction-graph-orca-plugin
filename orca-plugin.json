@@ -1,0 +1,109 @@
+{
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "friction-graph",
+  "name": "FrictionGraph",
+  "version": "0.2.0",
+  "engines": {
+    "orca": ">=1.4.291"
+  },
+  "main": "worker.mjs",
+  "capabilities": [
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    }
+  ],
+  "contributes": {
+    "customEditors": [
+      {
+        "id": "friction-graph-editor",
+        "title": "FrictionGraph",
+        "extensions": [
+          ".graph.yaml"
+        ],
+        "priority": "default",
+        "frame": "isolated",
+        "entry": "app/editor.html"
+      }
+    ],
+    "newFiles": [
+      {
+        "id": "new-graph",
+        "title": "FrictionGraph Note",
+        "extension": ".graph.yaml",
+        "template": "templates/empty.graph.yaml"
+      }
+    ],
+    "panels": [
+      {
+        "id": "friction-graph-panel",
+        "title": "FrictionGraph",
+        "ui": "html",
+        "whenHidden": "keep",
+        "entry": "app/panel.html",
+        "icon": {
+          "path": "M3 3h6v6H3z M15 9h6v6h-6z M3 15h6v6H3z M9 6h3v12H9 M12 12h3",
+          "viewBox": "0 0 24 24",
+          "mode": "stroke"
+        }
+      }
+    ],
+    "settings": [
+      {
+        "key": "vaultPath",
+        "type": "string",
+        "title": "笔记目录",
+        "default": ""
+      },
+      {
+        "key": "magpieUrl",
+        "type": "string",
+        "title": "Magpie 地址",
+        "default": "http://127.0.0.1:3425"
+      },
+      {
+        "key": "llmModel",
+        "type": "string",
+        "title": "语言模型",
+        "default": "deepseek/deepseek-v4-flash"
+      },
+      {
+        "key": "decisionModel",
+        "type": "string",
+        "title": "决策模型",
+        "default": "openrouter/typesafe/jev-1.16"
+      }
+    ],
+    "commands": [
+      {
+        "id": "friction-graph.openPanel",
+        "title": "打开 FrictionGraph"
+      },
+      {
+        "id": "friction-graph.auditCurrent",
+        "title": "审稿当前笔记"
+      },
+      {
+        "id": "friction-graph.openSample",
+        "title": "打开示例笔记"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "graph",
+        "text": "FrictionGraph",
+        "icon": "branch",
+        "command": "friction-graph.openPanel"
+      }
+    ]
+  }
+}

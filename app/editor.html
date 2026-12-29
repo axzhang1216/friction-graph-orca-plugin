@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  />
+  <link rel="icon" href="data:," /><link
+    rel="stylesheet"
+    href="./style.css"
+  /><title></title>
+  <body data-orca="editor">
+    <aside id="library" hidden aria-label="笔记库">
+      <div class="library-tools">
+        <input
+          type="search"
+          placeholder="搜索笔记"
+          aria-label="搜索笔记"
+        /><button id="new-note">+ 新建</button>
+      </div>
+      <div id="library-list"></div>
+      <div id="library-status" role="status"></div>
+      <footer id="library-footer"></footer>
+    </aside>
+    <aside id="drawer">
+      <div id="mirror" aria-hidden="true"></div>
+      <textarea
+        autofocus
+        id="raw"
+        spellcheck="false"
+        placeholder="写下此刻的想法"
+      ></textarea>
+    </aside>
+    <button id="extract" hidden>成节点</button>
+    <div id="divider"></div>
+    <main>
+      <svg id="grid">
+        <defs>
+          <pattern
+            id="dots"
+            width="24"
+            height="24"
+            patternUnits="userSpaceOnUse"
+          >
+            <circle cx="2" cy="2" r="0.85" />
+          </pattern>
+        </defs>
+        <rect width="100%" height="100%" fill="url(#dots)" />
+      </svg>
+      <div id="world">
+        <svg id="lines"></svg>
+        <div id="nodes"></div>
+      </div>
+      <div id="box" hidden></div>
+      <div id="review" hidden></div>
+      <nav></nav>
+    </main>
+    <aside id="outline" hidden></aside>
+    <section hidden></section>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

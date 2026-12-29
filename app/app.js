@@ -1,0 +1,2638 @@
+import './session.js'
+import { transport as io } from './transport.js'
+import { propagate, conflicts, ownState, supports, templates } from './logic.js'
+import { incrementalLayout } from './layout.js'
+import {
+  autosave,
+  types,
+  typeLabels,
+  symmetric,
+  kinds,
+  id,
+  blank,
+  measure,
+  annotate,
+  outline,
+  markdown,
+} from './model.js'
+import { draw, sample } from './lines.js'
+const $ = (s) => document.querySelector(s)
+const raw = $('#raw'),
+  mirror = $('#mirror'),
+  main = $('main'),
+  world = $('#world'),
+  nodes = $('#nodes'),
+  lines = $('#lines'),
+  panel = $('#outline'),
+  menu = $('section'),
+  nav = $('nav'),
+  drawer = $('#drawer'),
+  divider = $('#divider')
+function add(parent, tag, cls = '', text = '') {
+  const el = document.createElement(tag)
+  el.className = cls
+  el.textContent = text
+  parent.append(el)
+  return el
+}
+function button(parent, text, fn, cls = '') {
+  const b = add(parent, 'button', cls, text)
+  b.onmousedown = (e) => e.preventDefault()
+  b.onclick = fn
+  return b
+}
+let name,
+  g = blank(),
+  selected = new Set(),
+  edge,
+  asset,
+  preview,
+  request,
+  busy = false,
+  failed = false,
+  unsaved = false,
+  exported = false
+let z = 1,
+  x = 0,
+  y = 0,
+  space = false,
+  lastType = 0,
+  undo = [],
+  redo = [],
+  version = 0,
+  scope,
+  editing
+const els = new Map(),
+  snap = (n) => Math.round(n / 8) * 8
+const allNodes = () => g.nodes.concat(preview?.nodes || [])
+const allEdges = () => g.edges.concat(preview?.edges || [])
+const getNode = (k) => allNodes().find((n) => n.id === k)
+const getEdge = () => allEdges().find((e) => e.id === edge)
+const first = () => getNode([...selected][0])
+let uploads = 0
+const retryUploads = []
+const storage = autosave(
+  window,
+  () => ({
+    name,
+    g: {
+      ...g,
+      view: initialView
+        ? {
+            zoom: initialView.z,
+            pan: { x: initialView.x, y: initialView.y },
+            drawerCollapsed: initialView.closed,
+          }
+        : { zoom: z, pan: { x, y }, drawerCollapsed: drawer.hidden },
+    },
+    uploads: uploads + retryUploads.length,
+  }),
+  () => {
+    if (editing) document.activeElement.blur()
+  },
+  (failed) => {
+    unsaved = failed
+    toolbar()
+  },
+)
+const { save } = storage
+function reset() {
+  selected.clear()
+  edge = asset = null
+  hide()
+}
+function history() {
+  undo.push(structuredClone(g))
+  if (undo.length > 80) undo.shift()
+  redo = []
+}
+function change(fn) {
+  history()
+  fn()
+  render()
+  save()
+}
+function restore(from, to) {
+  if (!from.length) return
+  to.push(g)
+  g = from.pop()
+  cancel()
+  reset()
+  raw.value = g.raw
+  render()
+  save()
+}
+function cancel() {
+  version++
+  busy = failed = false
+  step = 0
+  segments = []
+  statements = []
+  initialView = null
+  review.inert = false
+  review.hidden = true
+  main.classList.remove('reviewing')
+  focal = undefined
+  preview = request = null
+  raw.readOnly = false
+}
+async function openNote(key) {
+  if (uploads || retryUploads.length) return
+  if (io.editor && name && key !== name) {
+    if (!(await flushNote())) return
+    await io.openInEditor(key)
+    hide()
+    return
+  }
+  if (name) {
+    await storage.drain()
+    if (unsaved || storage.pending) return
+  }
+  const before = storage.revision
+  const data = await io.getNote(key)
+  if (storage.pending || storage.revision !== before || uploads) return
+  cancel()
+  reset()
+  audit = data.audit
+  delete data.audit
+  g = data
+  name = key
+  undo = []
+  redo = []
+  x = g.view?.pan?.x ?? 0
+  y = g.view?.pan?.y ?? 0
+  z = g.view?.zoom ?? 1
+  toggleDrawer(
+    g.view?.drawerCollapsed ?? (io.embedded && innerWidth < 720),
+    false,
+  )
+  document.title = name + '.md'
+  raw.value = g.raw
+  scope = null
+  if (io.embedded) panel.hidden = true
+  if (!io.embedded) location.hash = encodeURIComponent(name)
+  document.body.classList.remove('no-note')
+  if (hostTitle)
+    hostTitle.textContent = g.raw.match(/^# +([^\n]+)/m)?.[1] || name
+  updateLibraryTitle()
+  if (!library.hidden) await refreshLibrary()
+  render()
+  if (!drawer.hidden && !io.embedded) raw.focus()
+}
+function hide() {
+  menu.hidden = true
+  menu.className = ''
+  menu.replaceChildren()
+}
+function popup(px, py, cls = '') {
+  menu.className = cls
+  menu.hidden = false
+  menu.style.left =
+    Math.max(0, Math.min(px, innerWidth - menu.offsetWidth - 8)) + 'px'
+  menu.style.top =
+    Math.max(0, Math.min(py, innerHeight - menu.offsetHeight - 8)) + 'px'
+}
+async function picker() {
+  hide()
+  const list = await io.listNotes()
+  if (list === null) {
+    add(menu, 'div', 'empty-vault', '未设置笔记目录')
+    popup(16, 60)
+    return
+  }
+  const input = add(menu, 'input', 'note-search'),
+    items = add(menu, 'div')
+  function filter() {
+    items.replaceChildren()
+    for (const n of list.filter((n) =>
+      [n.name, n.title, n.preview].some((t) => t.includes(input.value)),
+    ))
+      button(
+        items,
+        (n.folder ? n.name + ' · ' : '') +
+          (n.preview || n.title).replace(/^#{1,6}[ \t]+/, ''),
+        () => openNote(n.name),
+      )
+    if (!io.editor) button(items, '+', () => openNote(id()))
+    const group = add(items, 'div', 'templates')
+    templates.forEach(([title], index) => {
+      if (!title.includes(input.value)) return
+      button(group, title, async () => {
+        hide()
+        const result = await io.createFromTemplate(index)
+        await openNote(result.name)
+      })
+    })
+  }
+  input.oninput = filter
+  input.onkeydown = (e) => {
+    if (e.key === 'Enter') items.querySelector('button')?.click()
+  }
+  filter()
+  input.style.width = '280px'
+  popup(Math.max(4, innerWidth / 2 - 144), Math.min(80, innerHeight * 0.12))
+  input.focus()
+}
+// Keep source offsets intact. Trim each line independently so list markers
+// and blank lines between two omitted sentences don't get an underline.
+function lostWords({ start, end }) {
+  const spans = []
+  for (const line of g.raw.slice(start, end).matchAll(/[^\r\n]+/g)) {
+    const content = line[0].replace(/^\s*\d+[.)]\s+/, '')
+    const words = content.match(/[\p{L}\p{N}](?:.*[\p{L}\p{N}])?/u)
+    if (!words) continue
+    const offset =
+      start + line.index + line[0].length - content.length + words.index
+    spans.push({ start: offset, end: offset + words[0].length, cls: 'lost' })
+  }
+  return spans
+}
+// Text is always inserted as text nodes. Offsets refer to the original
+// UTF-16 string, including delimiters omitted in reading mode.
+function inline(parent, text, base = 0, editing = false, spans = []) {
+  function piece(value, offset, cls = '', tag = 'span', target) {
+    if (!value) return
+    const start = base + offset,
+      end = start + value.length
+    const overlapping = spans.filter((s) => s.end > start && s.start < end)
+    const cuts = new Set([start, end])
+    for (const s of overlapping) {
+      cuts.add(Math.max(start, s.start))
+      cuts.add(Math.min(end, s.end))
+    }
+    let pos = start
+    for (const stop of [...cuts].sort((a, b) => a - b)) {
+      if (stop === pos) continue
+      const classes = [
+        cls,
+        ...overlapping
+          .filter((s) => s.start <= pos && pos < s.end)
+          .map((s) => s.cls),
+      ]
+      const el = add(
+        parent,
+        tag,
+        classes.join(' ').trim(),
+        value.slice(pos - start, stop - start),
+      )
+      if (target) bindWiki(el, target)
+      el.dataset.start = pos
+      el.dataset.end = stop
+      pos = stop
+    }
+  }
+  const tokens =
+    /(!?\[\[[^\]\n]+\]\]|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\x60[^\x60\n]+\x60|#[\p{L}\p{N}_/-]+)/gu
+  let cursor = 0
+  for (const m of text.matchAll(tokens)) {
+    const v = m[0],
+      i = m.index
+    piece(text.slice(cursor, i), cursor)
+    const [a, b, cls, tag] = v.startsWith('!')
+      ? [3, 2, 'file']
+      : v.startsWith('[')
+        ? [2, 2, 'wiki']
+        : v.startsWith('#')
+          ? [0, 0, 'tag']
+          : v.startsWith('**')
+            ? [2, 2, 'weight', 'strong']
+            : v.startsWith('*')
+              ? [1, 1, 'slant', 'em']
+              : [1, 1, 'code', 'code']
+    if (editing) piece(v.slice(0, a), i, 'md')
+    const inner = v.slice(a, v.length - b)
+    if (!editing && cls === 'wiki') {
+      const [target, alias] = inner.split('|')
+      const label = alias || target
+      piece(
+        label,
+        i + a + (alias ? target.length + 1 : 0),
+        cls,
+        'span',
+        target.trim(),
+      )
+    } else piece(inner, i + a, cls, editing ? 'span' : tag)
+    if (editing && b) piece(v.slice(-b), i + v.length - b, 'md')
+    cursor = i + v.length
+  }
+  piece(text.slice(cursor), cursor)
+}
+function paint(mark) {
+  const reading = document.activeElement !== raw || raw.readOnly
+  const changed = drawer.classList.contains('reading') !== reading
+  const scroll = mirror.scrollTop
+  drawer.classList.toggle('reading', reading)
+  mirror.replaceChildren()
+  const lost =
+    step && !request.detached
+      ? measure(activeRows(), g.raw, request.start, request.end).discarded
+      : []
+  const spans = [
+    ...g.nodes
+      .filter((n) => n.source)
+      .map((n) => ({
+        ...n.source,
+        cls: n.id === focal ? 'anchor active-anchor' : 'anchor',
+      })),
+    ...lost.flatMap(lostWords),
+    ...(mark ? [{ ...mark, cls: 'hot' }] : []),
+  ]
+  let start = 0
+  for (const line of g.raw.split('\n')) {
+    const prefix = line.match(/^(?:#{1,6}|[-*>]|\d+\.)[ \t]+/)?.[0] || ''
+    const heading = prefix.startsWith('#')
+    const quote = prefix.startsWith('>')
+    const list = prefix && !heading && !quote
+    let target = mirror
+    if (reading) {
+      target = add(
+        mirror,
+        heading ? 'h' + prefix.trim().length : quote ? 'blockquote' : 'div',
+        heading ? '' : 'line' + (list ? ' list' : ''),
+      )
+      target.dataset.start = start + prefix.length
+      target.dataset.end = start + line.length
+      if (list) target.dataset.marker = /^\d/.test(prefix) ? prefix.trim() : '•'
+    } else if (prefix) add(mirror, 'span', 'md', prefix)
+    const formats =
+      !reading && heading
+        ? [...spans, { start, end: start + line.length, cls: 'weight' }]
+        : spans
+    inline(
+      target,
+      line.slice(prefix.length),
+      start + prefix.length,
+      !reading,
+      formats,
+    )
+    start += line.length + 1
+    if (!reading && start <= g.raw.length) mirror.append('\n')
+  }
+  if (!reading) mirror.append('\u200b')
+  mirror.scrollTop = reading && !changed ? scroll : raw.scrollTop
+  const hot = mirror.querySelector('.hot')
+  if (hot) {
+    hot.scrollIntoView({ block: 'nearest' })
+    if (!reading) raw.scrollTop = mirror.scrollTop
+  }
+}
+const extract = $('#extract')
+let focal, selectionTimer
+function mirrorOffset(node, offset) {
+  if (!node || !mirror.contains(node)) return
+  if (node.nodeType === Node.TEXT_NODE)
+    return Number(node.parentElement.dataset.start) + offset
+  return Number(
+    node.childNodes[offset]?.dataset?.start ?? node.dataset.end ?? g.raw.length,
+  )
+}
+function selectionRange() {
+  let start, end
+  if (document.activeElement === raw) {
+    start = raw.selectionStart
+    end = raw.selectionEnd
+  } else {
+    const s = getSelection()
+    if (!s.rangeCount || s.isCollapsed) return
+    const r = s.getRangeAt(0)
+    start = mirrorOffset(r.startContainer, r.startOffset)
+    end = mirrorOffset(r.endContainer, r.endOffset)
+  }
+  if (!(start < end)) return
+  const text = g.raw.slice(start, end)
+  if (!/[\p{L}\p{N}]/u.test(text)) return
+  return {
+    start: start + text.length - text.trimStart().length,
+    end: end - text.length + text.trimEnd().length,
+  }
+}
+function editRect(offset) {
+  const walker = document.createTreeWalker(mirror, NodeFilter.SHOW_TEXT)
+  let pos = 0
+  while (walker.nextNode()) {
+    const node = walker.currentNode
+    if (pos + node.length >= offset) {
+      const range = document.createRange()
+      range.setStart(node, offset - pos)
+      range.collapse(true)
+      return range.getBoundingClientRect()
+    }
+    pos += node.length
+  }
+}
+function selectionChanged() {
+  clearTimeout(selectionTimer)
+  extract.hidden = true
+  if (request || !name || drawer.hidden) return
+  const source = selectionRange()
+  if (!source) {
+    if (document.activeElement !== raw && getSelection().isCollapsed) return
+    if (
+      document.activeElement === raw &&
+      raw.selectionStart === raw.selectionEnd
+    )
+      focusAt(raw.selectionStart)
+    else clearFocus()
+    return
+  }
+  clearFocus()
+  selectionTimer = setTimeout(() => {
+    if (request || drawer.hidden || !selectionRange()) return
+    const rect =
+      document.activeElement === raw
+        ? editRect(source.end)
+        : [...getSelection().getRangeAt(0).getClientRects()].at(-1)
+    if (!rect || !rect.height) return
+    extract.hidden = false
+    extract.style.left =
+      Math.max(
+        8,
+        Math.min(
+          innerWidth - extract.offsetWidth - 8,
+          rect.right - extract.offsetWidth / 2,
+        ),
+      ) + 'px'
+    const top = Math.max(
+      4,
+      Math.min(innerHeight - extract.offsetHeight - 4, rect.top - 36),
+    )
+    extract.style.top = top + 'px'
+    extract.dataset.tip = top < 44 ? 'below' : 'above'
+    const box = extract.getBoundingClientRect()
+    extract.style.setProperty('--tip-center', box.left + box.width / 2 + 'px')
+  }, 100)
+}
+function dismissSelection() {
+  clearTimeout(selectionTimer)
+  extract.hidden = true
+}
+extract.onmousedown = (e) => e.preventDefault()
+extract.onclick = makeNode
+document.addEventListener('selectionchange', selectionChanged)
+raw.addEventListener('select', selectionChanged)
+raw.addEventListener('click', selectionChanged)
+mirror.addEventListener('scroll', dismissSelection)
+function focusAt(offset) {
+  const n = g.nodes
+    .filter(
+      (n) => n.source && offset >= n.source.start && offset < n.source.end,
+    )
+    .sort(
+      (a, b) => a.source.end - a.source.start - (b.source.end - b.source.start),
+    )[0]
+  setFocus(n)
+}
+function clearFocus() {
+  setFocus(null)
+}
+function setFocus(n, repaint = false) {
+  if (!repaint && focal === n?.id) return
+  focal = n?.id
+  const related = new Set()
+  for (const e of g.edges) {
+    if (n && (e.from === focal || e.to === focal))
+      related.add(e.from === focal ? e.to : e.from)
+  }
+  els.forEach((el, k) => {
+    el.classList.toggle('focal', k === focal)
+    el.classList.toggle('neighbor', related.has(k))
+    el.classList.toggle('dim', !!n && k !== focal && !related.has(k))
+  })
+  const direct = new Set(
+    n
+      ? g.edges
+          .filter((e) => e.from === focal || e.to === focal)
+          .map((e) => e.id)
+      : [],
+  )
+  for (const el of lines.querySelectorAll('.edge')) {
+    el.classList.toggle('related', direct.has(el.dataset.id))
+    el.classList.toggle('dim', !!n && !direct.has(el.dataset.id))
+  }
+  for (const el of mirror.querySelectorAll('.anchor')) {
+    el.classList.toggle(
+      'active-anchor',
+      !!n?.source &&
+        +el.dataset.start >= n.source.start &&
+        +el.dataset.end <= n.source.end,
+    )
+  }
+  if (n && !repaint) follow([n], true)
+}
+function follow(items, focus = false) {
+  if (!items.length) return
+  const rects = items.map((n) => {
+    const el = els.get(n.id)
+    return {
+      left: n.x * z + x,
+      top: n.y * z + y,
+      right: (n.x + el.offsetWidth) * z + x,
+      bottom: (n.y + el.offsetHeight) * z + y,
+    }
+  })
+  const left = Math.min(...rects.map((r) => r.left)),
+    right = Math.max(...rects.map((r) => r.right))
+  const top = Math.min(...rects.map((r) => r.top)),
+    bottom = Math.max(...rects.map((r) => r.bottom))
+  const w = main.clientWidth,
+    h = main.clientHeight
+  if (
+    focus
+      ? left >= 40 && right <= w - 40 && top >= 40 && bottom <= h - 40
+      : right > 0 && left < w && bottom > 0 && top < h
+  )
+    return
+  x += Math.max(48, (w - (right - left)) / 2) - left
+  y += Math.max(48, (h - (bottom - top)) / 2) - top
+  main.classList.add('following')
+  transform()
+  clearTimeout(follow.timer)
+  follow.timer = setTimeout(() => main.classList.remove('following'), 230)
+  if (!request) storage.defer()
+}
+function arrange(incoming, edges = [], anchor, origin) {
+  const measured = g.nodes.concat(incoming).map((n) => {
+    const existing = z >= 0.7 && !incoming.includes(n) && els.get(n.id)
+    const el = existing || add(main, 'div', 'node probe ' + n.kind)
+    if (!existing) inline(add(el, 'div', 'copy'), n.text)
+    const result = { ...n, width: el.offsetWidth, height: el.offsetHeight }
+    if (!existing) el.remove()
+    return result
+  })
+  const placed = incrementalLayout({
+    nodes: measured,
+    edges: g.edges.concat(edges),
+    assets: g.assets,
+    lockedIds: g.nodes.map((n) => n.id),
+    newIds: incoming.map((n) => n.id),
+    anchorId: anchor,
+    origin,
+  })
+  return incoming.map((n, i) => {
+    const { x, y } = placed[g.nodes.length + i]
+    return { ...n, x, y }
+  })
+}
+function makeNode() {
+  const source = selectionRange()
+  if (!source || request) return
+  const old = g.nodes.find(
+    (n) => n.source?.start === source.start && n.source.end === source.end,
+  )
+  dismissSelection()
+  raw.blur()
+  getSelection().removeAllRanges()
+  reset()
+  clearFocus()
+  if (old) {
+    setFocus(old)
+    const el = els.get(old.id)
+    el.classList.add('flash')
+    setTimeout(() => el.classList.remove('flash'), 600)
+    return
+  }
+  const text = g.raw.slice(source.start, source.end)
+  const [n] = arrange([
+    {
+      id: id(),
+      kind: 'statement',
+      text,
+      source,
+      tokens: annotate(text, g.raw, source),
+    },
+  ])
+  change(() => g.nodes.push(n))
+  follow([n])
+}
+
+raw.onfocus = () => paint()
+raw.onblur = () => {
+  dismissSelection()
+  clearFocus()
+  paint()
+}
+raw.onscroll = () => {
+  if (!drawer.classList.contains('reading')) mirror.scrollTop = raw.scrollTop
+}
+raw.oninput = () => {
+  clearFocus()
+  if (!storage.scheduled) history()
+  cancel()
+  const old = g.raw
+  g.raw = raw.value
+  for (const n of g.nodes)
+    if (n.source) {
+      const quote = old.slice(n.source.start, n.source.end)
+      const at =
+        g.raw.slice(n.source.start, n.source.end) === quote
+          ? n.source.start
+          : g.raw.indexOf(quote)
+      if (at < 0) delete n.source
+      else n.source = { start: at, end: at + quote.length }
+    }
+  storage.defer()
+  paint()
+  toolbar()
+}
+function offsetAt(e) {
+  const p =
+    document.caretPositionFromPoint?.(e.clientX, e.clientY) ||
+    document.caretRangeFromPoint?.(e.clientX, e.clientY)
+  const node = p?.offsetNode || p?.startContainer
+  if (node?.nodeType === Node.TEXT_NODE && mirror.contains(node)) {
+    const range = node.parentElement.dataset
+    return Math.min(+range.end, +range.start + (p.offset ?? p.startOffset))
+  }
+  const row = e.target.closest('[data-start]')
+  if (!row)
+    return e.clientY < mirror.getBoundingClientRect().top + 40
+      ? 0
+      : g.raw.length
+  return e.clientX <= row.getBoundingClientRect().left + 24
+    ? +row.dataset.start
+    : +row.dataset.end
+}
+mirror.onpointerdown = (e) => {
+  if (e.button || raw.readOnly) return
+  const offset = offsetAt(e)
+  window.addEventListener(
+    'pointerup',
+    (up) => {
+      if (
+        Math.hypot(up.clientX - e.clientX, up.clientY - e.clientY) > 3 ||
+        raw.readOnly
+      )
+        return
+      if (e.target.navigate) {
+        e.target.navigate()
+        return
+      }
+      getSelection().removeAllRanges()
+      raw.focus({ preventScroll: true })
+      raw.setSelectionRange(offset, offset)
+      const target = editRect(offset)
+      if (target?.height)
+        raw.scrollTop += target.top - e.clientY + target.height / 2
+      mirror.scrollTop = raw.scrollTop
+      focusAt(offset)
+    },
+    { once: true },
+  )
+}
+mirror.onmousemove = (e) => {
+  if (!step || request.detached) return
+  const i = offsetAt(e)
+  activeRows().forEach((n, index) => {
+    const el = step === 3 ? els.get(n.id) : review.children[index]
+    el?.classList.toggle('hot', i >= n.source.start && i < n.source.end)
+  })
+}
+mirror.onmouseleave = () => {
+  els.forEach((el) => el.classList.remove('hot'))
+  review.querySelectorAll('.hot').forEach((el) => el.classList.remove('hot'))
+}
+function reveal(n) {
+  if (io.embedded && innerWidth < 720 && drawer.hidden) return
+  if (!n?.source) return
+  toggleDrawer(false)
+  paint(n.source)
+}
+function toggleDrawer(closed = !drawer.hidden, persist = true) {
+  if (persist && name && drawer.hidden !== closed) storage.defer()
+  if (closed) {
+    dismissSelection()
+    clearFocus()
+  }
+  drawer.hidden = closed
+  divider.classList.toggle('closed', closed)
+  rememberView()
+}
+const labels = { valid: '成立', weak: '弱假设', doubt: '存疑', refuted: '证伪' }
+const categories = {
+  assumption: '隐含假设',
+  leap: '逻辑跳跃',
+  counterexample: '反例',
+}
+const stateBar = add(main, 'div', 'state-bar')
+let audit = null,
+  auditing = false,
+  effective = new Map(),
+  conflictFlags = new Map(),
+  hoverTimer
+function chooseState() {
+  stateBar.replaceChildren()
+  stateBar.hidden = true
+  const n = first()
+  if (!n || selected.size !== 1 || request || editing || z < 0.4) return
+  const el = els.get(n.id)
+  if (!el) return
+  for (const state of Object.keys(labels)) {
+    const b = button(stateBar, labels[state], () => {
+      if (ownState(n) === state) return
+      raw.blur()
+      change(() => {
+        if (state === 'valid') delete n.state
+        else n.state = state
+      })
+    })
+    b.setAttribute('aria-pressed', String(ownState(n) === state))
+  }
+  stateBar.hidden = false
+  const top = y + n.y * z
+  if (top + el.offsetHeight * z < 0 || top > main.clientHeight) {
+    stateBar.hidden = true
+    return
+  }
+  place(stateBar, {
+    x: Math.max(
+      8,
+      Math.min(
+        main.clientWidth - stateBar.offsetWidth - 8,
+        x + (n.x + el.offsetWidth / 2) * z - stateBar.offsetWidth / 2,
+      ),
+    ),
+    y: Math.max(
+      8,
+      Math.min(
+        main.clientHeight - stateBar.offsetHeight - 8,
+        top > stateBar.offsetHeight + 20
+          ? top - stateBar.offsetHeight - 14
+          : top +
+              (el.offsetHeight +
+                (el.querySelector('.rack')?.offsetHeight || 0)) *
+                z +
+              14,
+      ),
+    ),
+  })
+}
+function decorate(el, n) {
+  if (n.ghost) return
+  const strength = effective.get(n.id),
+    own = ownState(n)
+  el.dataset.effective = strength
+  if (conflictFlags.has(n.id)) el.dataset.conflict = 'true'
+  const inputs = g.edges.filter((e) => e.to === n.id && supports(e))
+  if (inputs.length >= 2) {
+    const gate = button(
+      el,
+      n.gate === 'or' ? '∨' : '∧',
+      () => {
+        if (request || editing) return
+        raw.blur()
+        change(() => {
+          if (n.gate === 'or') delete n.gate
+          else n.gate = 'or'
+        })
+      },
+      'gate',
+    )
+    gate.setAttribute('aria-label', n.gate === 'or' ? '或' : '且')
+  }
+  if (own !== 'valid')
+    add(el, 'span', 'own-state', labels[own]).dataset.level = own
+  if (strength !== own) add(el, 'span', 'inherited', labels[strength])
+  if (!step) reviewBadge(el, n.id, 'nodeId')
+}
+function near(el, cls) {
+  clearTimeout(hoverTimer)
+  const r = el.getBoundingClientRect()
+  popup(r.left, r.bottom + 10, cls)
+  const w = menu.offsetWidth,
+    h = menu.offsetHeight
+  const obstacles = [
+    ...document.querySelectorAll(
+      '.node,.rack, .audit-pin, nav, .state-bar:not([hidden])',
+    ),
+  ].map((item) => item.getBoundingClientRect())
+  const options = [
+    [r.left, r.bottom + 10],
+    [r.left, r.top - h - 10],
+    [r.right + 10, r.bottom - h],
+    [r.right + 10, r.top],
+    [r.left - w - 10, r.top],
+    [r.right - w, r.bottom + 10],
+    [r.right - w, r.top - h - 10],
+  ].map(([x, y]) => [
+    Math.max(8, Math.min(innerWidth - w - 8, x)),
+    Math.max(8, Math.min(innerHeight - h - 8, y)),
+  ])
+  const cost = ([x, y]) =>
+    obstacles.reduce(
+      (sum, b) =>
+        sum +
+        Math.max(0, Math.min(b.right + 6, x + w) - Math.max(b.left - 6, x)) *
+          Math.max(0, Math.min(b.bottom + 6, y + h) - Math.max(b.top - 6, y)),
+      0,
+    )
+  options.sort((a, b) => cost(a) - cost(b))
+  popup(...options[0], cls)
+}
+function leaveCard() {
+  if (!menu.classList.contains('peek')) return
+  clearTimeout(hoverTimer)
+  hoverTimer = setTimeout(() => {
+    if (menu.classList.contains('peek') && !menu.matches(':hover')) hide()
+  }, 260)
+}
+menu.addEventListener('mouseleave', leaveCard)
+menu.addEventListener('mouseenter', () => clearTimeout(hoverTimer))
+function reviewBadge(parent, key, field) {
+  const items = audit?.items.filter((item) => item[field] === key)
+  if (!items?.length) return
+  const b = button(parent, '', show, 'audit-pin')
+  b.setAttribute('aria-label', '审稿')
+  b.innerHTML =
+    '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12H3a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1H9l-4 2.5zM5 6h6M5 9h3"/></svg>'
+  b.onmouseenter = show
+  b.onmouseleave = leaveCard
+  function show() {
+    if (!menu.hidden && !menu.classList.contains('peek')) return
+    hide()
+    for (const item of items) {
+      const row = add(menu, 'div', 'opinion')
+      add(row, 'strong', '', categories[item.type])
+      button(row, '忽略', () => runAudit('DELETE', item.id))
+      add(row, 'div', '', item.note)
+    }
+    if (audit.items.length > 1)
+      button(menu, '清空', () => runAudit('DELETE'), 'clear-audit')
+    near(b, 'peek audit-card')
+  }
+  return b
+}
+async function runAudit(method = 'POST', item) {
+  if (
+    io.unbound ||
+    request ||
+    editing ||
+    auditing ||
+    (!g.nodes.length && method === 'POST')
+  )
+    return
+  const owner = name
+  hide()
+  auditing = true
+  toolbar()
+  try {
+    await storage.drain()
+    if (owner !== name || storage.pending) return
+    const result =
+      method === 'POST'
+        ? await io.auditNote(owner)
+        : item
+          ? await io.dismissAudit(owner, item)
+          : await io.clearAudit(owner)
+    if (owner === name) {
+      audit = result
+      if (!editing && !request) render()
+    }
+  } catch {
+    if (owner === name) {
+      button(menu, '重试', () => runAudit(method, item))
+      near(nav, '')
+    }
+  } finally {
+    auditing = false
+    toolbar()
+  }
+}
+function bindWiki(el, target) {
+  if (!/^[\p{L}\p{N}_ -]{1,100}$/u.test(target)) return
+  el.dataset.target = target
+  const lookup = () => io.getNoteMeta(target).catch(() => null)
+  el.onmouseenter = async () => {
+    if (
+      request ||
+      editing ||
+      (!menu.hidden && !menu.classList.contains('peek'))
+    )
+      return
+    const data = await lookup()
+    if (
+      !el.isConnected ||
+      !el.matches(':hover') ||
+      (!menu.hidden && !menu.classList.contains('peek'))
+    )
+      return
+    el.classList.toggle('missing', !data)
+    if (!data) {
+      if (menu.classList.contains('peek')) hide()
+      return
+    }
+    hide()
+    add(menu, 'strong', '', data.title)
+    for (const [key, value] of Object.entries(data.attrs)) {
+      if (key === 'title') continue
+      const row = add(menu, 'div', 'property')
+      add(row, 'span', '', key)
+      add(
+        row,
+        'span',
+        '',
+        typeof value === 'object' ? JSON.stringify(value) : String(value),
+      )
+    }
+    if (data.excerpt) add(menu, 'p', '', data.excerpt)
+    near(el, 'peek reference')
+  }
+  el.onmouseleave = leaveCard
+  el.navigate = async () => {
+    if (request || editing) return
+    const data = await lookup()
+    if (!el.isConnected || request || editing) return
+    if (data) {
+      hide()
+      await openNote(target)
+    } else if (mirror.contains(el)) {
+      raw.focus()
+      raw.setSelectionRange(+el.dataset.start, +el.dataset.start)
+    }
+  }
+  if (!mirror.contains(el)) el.onclick = () => el.navigate()
+}
+function toolbar() {
+  nav.replaceChildren()
+  nav.className = step ? 'preview' : ''
+  if (unsaved || retryUploads.length)
+    button(nav, '未保存', () => {
+      if (unsaved) save()
+      for (const args of retryUploads.splice(0)) attach(...args)
+      toolbar()
+    })
+  if (step) return steps()
+  if (failed) {
+    add(nav, 'span', '', '拆图失败')
+    button(nav, '重试', () => advance(1))
+    button(nav, '放弃', discard)
+    return
+  } else
+    button(nav, busy ? '拆图中' : '拆图', () => split(), busy ? 'busy' : '')
+  if (g.nodes.length && !io.unbound) {
+    const control = button(
+      nav,
+      '审稿',
+      () => runAudit(),
+      'audit-action' +
+        (auditing ? ' busy' : '') +
+        (audit?.engine.mode === 'fallback' ? ' degraded' : ''),
+    )
+    control.disabled = auditing
+  }
+  button(nav, '大纲', toggleOutline)
+  button(nav, exported ? '已导出' : '导出', download)
+  button(
+    nav,
+    Math.round(z * 100) + '%',
+    () => {
+      x = y = 0
+      z = 1
+      storage.defer()
+      render()
+    },
+    'num',
+  )
+}
+let step = 0,
+  segments = [],
+  statements = [],
+  retryStep,
+  anchorId,
+  initialView
+const review = $('#review')
+const activeRows = () =>
+  step === 1 ? segments : step === 2 ? statements : preview?.nodes || []
+function retoken(row) {
+  row.tokens = annotate(row.text, request.raw, row.source)
+  const quote = request.raw.slice(row.source.start, row.source.end)
+  row.rate = measure(
+    [{ tokens: row.tokens, source: { start: 0, end: quote.length } }],
+    quote,
+  ).rate
+  return row
+}
+function rowText(row, field) {
+  field.replaceChildren()
+  if (step === 1) {
+    field.textContent = row.text
+    return
+  }
+  for (const t of row.tokens)
+    add(field, 'span', t.fromSource ? '' : 'ai', t.text)
+}
+function splitRow(index, at) {
+  const row = segments[index]
+  if (/^[\uDC00-\uDFFF]/.test(row.text[at])) at++
+  if (!row.text.slice(0, at).trim() || !row.text.slice(at).trim()) return
+  const { start, end } = row.source
+  const chars = Array.from(row.text.slice(0, at))
+  const token = row.tokens.slice(chars.length).find((t) => t.fromSource)
+  const original = request.raw.slice(start, end)
+  const cut =
+    token?.offset != null
+      ? Array.from(original).slice(0, token.offset).join('').length
+      : at
+  let middle = Math.min(end - 1, start + Math.max(1, cut))
+  if (/^[\uDC00-\uDFFF]/.test(request.raw[middle])) middle--
+  if (middle <= start) return
+  segments.splice(
+    index,
+    1,
+    retoken({
+      ...row,
+      text: row.text.slice(0, at),
+      source: { start, end: middle },
+    }),
+    retoken({
+      ...row,
+      id: id(),
+      text: row.text.slice(at),
+      source: { start: middle, end },
+    }),
+  )
+  renderReview(index + 1)
+}
+function mergeRow(i) {
+  if (!i) return
+  const a = segments[i - 1],
+    b = segments[i]
+  a.text += request.raw.slice(a.source.end, b.source.start) + b.text
+  a.source.end = b.source.end
+  a.skip = false
+  retoken(a)
+  segments.splice(i, 1)
+  renderReview(i - 1)
+}
+function caretIn(field) {
+  const selection = getSelection()
+  if (!selection.rangeCount || !field.contains(selection.focusNode)) return null
+  const range = document.createRange()
+  range.selectNodeContents(field)
+  range.setEnd(selection.focusNode, selection.focusOffset)
+  return range.toString().length
+}
+function renderReview(focusIndex) {
+  review.hidden = !step || step === 3
+  main.classList.toggle('reviewing', !review.hidden)
+  review.replaceChildren()
+  if (review.hidden) return
+  activeRows().forEach((row, i) => {
+    const card = add(review, 'div', 'review-row')
+    card.dataset.id = row.id
+    const field = add(card, 'div', 'sentence')
+    field.contentEditable = busy ? 'false' : 'plaintext-only'
+    field.spellcheck = false
+    const actions = add(card, 'div', 'actions')
+    let restore
+    function update() {
+      card.classList.toggle('skip', !!row.skip)
+      card.classList.toggle('low', step === 2 && row.rate < 90)
+      if (restore) restore.hidden = row.text === row.originalText
+    }
+    function toggle() {
+      row.skip = !row.skip
+      update()
+      toolbar()
+      paint()
+    }
+    if (step === 1) {
+      button(actions, '拆分', () =>
+        splitRow(i, caretIn(field) ?? Math.ceil(row.text.length / 2)),
+      )
+      if (i) button(actions, '合并', () => mergeRow(i))
+    } else
+      restore = button(actions, '还原', () => {
+        row.text = row.originalText
+        retoken(row)
+        rowText(row, field)
+        update()
+        toolbar()
+        paint()
+      })
+    button(actions, '×', toggle)
+    rowText(row, field)
+    update()
+    field.oninput = () => {
+      row.text = field.innerText.replace(/\n+$/, '')
+      retoken(row)
+      update()
+      toolbar()
+      paint(row.source)
+    }
+    field.onblur = () => {
+      if (field.isConnected) rowText(row, field)
+    }
+    field.onkeydown = (e) => {
+      if (e.isComposing || e.key === 'Escape') return
+      e.stopPropagation()
+      if (e.key === 'Enter') {
+        e.preventDefault()
+        if (step === 1) splitRow(i, caretIn(field))
+        else field.blur()
+      } else if (
+        step === 1 &&
+        i &&
+        e.key === 'Backspace' &&
+        getSelection().isCollapsed &&
+        caretIn(field) === 0
+      ) {
+        e.preventDefault()
+        mergeRow(i)
+      } else if (e.key === 'Delete' && getSelection().isCollapsed) {
+        e.preventDefault()
+        toggle()
+      }
+    }
+    card.onmouseenter = () => {
+      if (!request.detached) reveal(row)
+    }
+    card.onmouseleave = () => paint()
+  })
+  if (focusIndex != null)
+    review.children[focusIndex]?.querySelector('.sentence').focus()
+  toolbar()
+  paint()
+}
+function showStep(next) {
+  if (io.embedded && innerWidth < 720) toggleDrawer(true, false)
+  step = next
+  reset()
+  render()
+  review.scrollTop = 0
+}
+function back() {
+  if (busy) return
+  failed = false
+  if (step === 3) {
+    for (const node of preview.nodes) {
+      const row = statements.find((n) => n.id === node.id)
+      Object.assign(row, { text: node.text, kind: node.kind, skip: node.skip })
+      retoken(row)
+    }
+  }
+  preview = null
+  showStep(step - 1)
+}
+function steps() {
+  const engine = request.engines[step]
+  if (engine?.mode === 'fallback') {
+    const degraded = !engine.warnings.includes('offline_only')
+    add(nav, 'span', 'offline num' + (degraded ? ' degraded' : ''), '离线')
+  }
+  add(
+    nav,
+    'span',
+    'num step',
+    step + '/3 ' + ['', '分句', '润色', '连线'][step],
+  )
+  const rows = activeRows()
+  const low = rows.some((n) => !n.skip && n.rate < 90)
+  const rate = measure(rows, request.raw, request.start, request.end).rate
+  const warn = rate < 90 || low
+  if (step > 1)
+    add(nav, 'span', 'num' + (warn ? ' warn' : ''), '保留 ' + rate + '%')
+  if (busy) button(nav, '拆图中', () => {}, 'busy')
+  else {
+    if (step > 1) button(nav, '上一步', back)
+    if (failed) {
+      add(nav, 'span', '', '拆图失败')
+      button(nav, '重试', () => advance(retryStep))
+    } else {
+      const next = button(
+        nav,
+        step === 3 ? '采纳' : '下一步',
+        () => (step === 3 ? accept() : advance(step + 1)),
+        step > 1 && warn ? 'warn' : '',
+      )
+      next.disabled = !rows.some((n) => !n.skip && n.text.trim())
+    }
+  }
+  button(nav, '放弃', discard)
+}
+function split() {
+  if (busy || step || editing) return
+  const range = selectionRange()
+  const n = document.activeElement !== raw && !range ? first() : null
+  const source = range || n?.source
+  const detached = !!n && !source
+  const text = detached ? n.text : g.raw
+  const start = source?.start ?? 0,
+    end = source?.end ?? text.length
+  if (!text.slice(start, end).trim()) return
+  anchorId = n?.id
+  initialView = { x, y, z, closed: drawer.hidden }
+  request = { raw: text, start, end, fine: !!n, detached, engines: {} }
+  clearFocus()
+  extract.hidden = true
+  reset()
+  advance(1)
+}
+async function advance(next) {
+  if (busy) return
+  const ticket = ++version
+  retryStep = next
+  busy = true
+  failed = false
+  toolbar()
+  review.inert = true
+  try {
+    let data
+    if (next === 1) {
+      const { start, end, fine } = request
+      data = await io.splitSegment({
+        raw: request.raw,
+        start,
+        end,
+        fine,
+      })
+      if (ticket !== version) return
+      // Older servers return a single graph. Keep review editable at all three steps.
+      if (!data.segments && data.nodes) {
+        request.legacy = data
+        data.segments = data.nodes.map(({ id, source }) => ({
+          id,
+          ...source,
+          text: request.raw.slice(source.start, source.end),
+        }))
+      }
+      if (!data.segments.length) throw Error('empty')
+      segments = data.segments.map(({ id, text, start, end }) =>
+        retoken({ id, text, source: { start, end } }),
+      )
+      raw.readOnly = true
+      raw.blur()
+      getSelection().removeAllRanges()
+    } else if (next === 2) {
+      const rows = segments.filter((n) => !n.skip && n.text.trim())
+      // Edited sentences have their own temporary offsets. Restore real spans by id.
+      let draft = '',
+        cursor = 0
+      const input = rows.map(({ id, text, source }) => {
+        draft += request.raw.slice(cursor, source.start)
+        cursor = source.end
+        const start = draft.length
+        draft += text
+        const end = draft.length
+        return { id, text, start, end }
+      })
+      draft += request.raw.slice(cursor)
+      data = request.legacy
+        ? {
+            engine: request.legacy.engine,
+            statements: rows.map(({ id, text }) => {
+              const old = request.legacy.nodes.find((n) => n.id === id)
+              return {
+                id,
+                originalText: text,
+                kind: old?.kind ?? 'statement',
+                text:
+                  old &&
+                  text === request.raw.slice(old.source.start, old.source.end)
+                    ? old.text
+                    : text,
+              }
+            }),
+          }
+        : await io.splitPolish({ raw: draft, segments: input })
+      if (ticket !== version) return
+      statements = data.statements.map((n) => {
+        const source = rows.find((r) => r.id === n.id).source
+        const previous = statements.find(
+          (r) => r.id === n.id && r.originalText === n.originalText,
+        )
+        return retoken({ ...(previous ?? n), source })
+      })
+    } else {
+      const rerun = step === 3
+      const rows = rerun
+        ? preview.nodes
+        : statements.filter((n) => !n.skip && n.text.trim())
+      data = request.legacy
+        ? {
+            engine: request.legacy.engine,
+            edges: request.legacy.edges.filter(
+              (e) =>
+                rows.some((n) => n.id === e.from) &&
+                rows.some((n) => n.id === e.to),
+            ),
+          }
+        : await io.splitLink({
+            raw: request.raw,
+            statements: rows.map(({ id, text, source }) => ({
+              id,
+              text,
+              originalText: request.raw.slice(source.start, source.end),
+            })),
+            existingNodes: g.nodes.map(({ id, text }) => ({ id, text })),
+            existingEdges: g.edges,
+          })
+      if (ticket !== version) return
+      const edges = data.edges.map((e) => ({ ...e, ghost: true }))
+      const ghosts = rerun
+        ? rows
+        : arrange(
+            rows.map((n) => ({ ...n, ghost: true })),
+            edges,
+            anchorId,
+          )
+      preview = { nodes: ghosts, edges }
+    }
+    request.engines[next] = data.engine
+    showStep(next)
+    if (next === 3) follow(preview.nodes)
+  } catch {
+    if (ticket === version) failed = true
+  } finally {
+    if (ticket === version) {
+      busy = false
+      review.inert = false
+      review
+        .querySelectorAll('.sentence')
+        .forEach((el) => (el.contentEditable = 'plaintext-only'))
+      toolbar()
+    }
+  }
+}
+function discard() {
+  if (initialView) {
+    ;({ x, y, z } = initialView)
+    toggleDrawer(initialView.closed, false)
+  }
+  cancel()
+  reset()
+  render()
+  if (!drawer.hidden) raw.focus()
+}
+function accept() {
+  if (!preview) return
+  const incoming = preview.nodes.filter((n) => !n.skip)
+  const kept = new Set(g.nodes.concat(incoming).map((n) => n.id))
+  const edges = preview.edges.filter(
+    (e) => !e.skip && kept.has(e.from) && kept.has(e.to),
+  )
+  for (const n of incoming) {
+    delete n.originalText
+    delete n.rate
+    delete n.ghost
+    delete n.skip
+    if (request.detached) delete n.source
+  }
+  for (const e of edges) {
+    delete e.confidence
+    delete e.ghost
+    delete e.skip
+  }
+  cancel()
+  reset()
+  change(() => {
+    g.nodes.push(...incoming)
+    g.edges.push(...edges)
+  })
+  for (const n of incoming) els.get(n.id).classList.add('accepted')
+}
+function rememberView() {
+  if (name && !request)
+    io.view({ zoom: z, pan: { x, y }, drawerCollapsed: drawer.hidden })
+}
+function transform() {
+  rememberView()
+  $('#dots').setAttribute(
+    'patternTransform',
+    'translate(' + x + ' ' + y + ') scale(' + z + ')',
+  )
+  $('#grid').style.opacity = z < 0.45 ? '0' : '1'
+  world.style.transform = 'translate(' + x + 'px,' + y + 'px) scale(' + z + ')'
+  world.className = z < 0.4 ? 'tiny' : z < 0.7 ? 'compact' : ''
+}
+function render() {
+  effective = propagate(g)
+  conflictFlags = conflicts(g, effective)
+  transform()
+  nodes.replaceChildren()
+  els.clear()
+  for (const n of allNodes()) {
+    const el = add(
+      nodes,
+      'div',
+      'node ' +
+        n.kind +
+        (n.ghost ? ' ghost' : '') +
+        (n.skip ? ' skip' : '') +
+        (selected.has(n.id) ? ' selected' : ''),
+    )
+    els.set(n.id, el)
+    el.dataset.id = n.id
+    place(el, n)
+    if (n.kind === 'negative')
+      el.innerHTML =
+        '<svg class="cut" width="14" height="14" aria-hidden="true">' +
+        '<path d="M0.5 10L10 0.5" stroke-width="1"/>' +
+        '<path d="M6.5 6.5L11 11M11 6.5L6.5 11" stroke="var(--neg)" stroke-width="1.35"/></svg>'
+    if (
+      n.kind === 'open' &&
+      allEdges().some((e) => e.from === n.id || e.to === n.id)
+    )
+      el.classList.add('linked')
+    const copy = add(el, 'div', 'copy')
+    const alterations = []
+    if (n.tokens?.map((t) => t.text).join('') === n.text) {
+      let pos = 0
+      for (const t of n.tokens) {
+        if (!t.fromSource)
+          alterations.push({ start: pos, end: pos + t.text.length, cls: 'ai' })
+        pos += t.text.length
+      }
+    }
+    inline(copy, n.text, 0, false, alterations)
+    decorate(el, n)
+    if (n.ghost) {
+      el.onmouseenter = () => {
+        if (!request.detached) reveal(n)
+      }
+      el.onmouseleave = () => paint()
+    } else {
+      for (const [l, t] of [
+        [0, 50],
+        [50, 0],
+        [100, 50],
+        [50, 100],
+      ]) {
+        const port = add(el, 'div', 'port' + (l === 100 ? ' right' : ''))
+        port.style.left = l + '%'
+        port.style.top = t + '%'
+      }
+    }
+    const assets = g.assets.filter((a) => a.node === n.id)
+    if (assets.length) {
+      const rack = add(el, 'div', 'rack')
+      if (z < 0.7) add(rack, 'span', 'count', assets.length)
+      else {
+        assets.slice(0, 4).forEach((a) => satellite(rack, a))
+        if (assets.length > 4)
+          button(
+            rack,
+            '+' + (assets.length - 4),
+            (e) => {
+              hide()
+              assets.slice(4).forEach((a) => satellite(menu, a))
+              popup(e.clientX, e.clientY)
+            },
+            'count',
+          )
+      }
+    }
+  }
+  for (const a of g.assets) if (!a.node) satellite(nodes, a)
+  redraw()
+  toolbar()
+  paint()
+  renderReview()
+  renderOutline()
+}
+function place(el, n) {
+  el.style.left = n.x + 'px'
+  el.style.top = n.y + 'px'
+}
+function redraw() {
+  draw(lines, els, allEdges(), edge)
+  chooseState()
+  nodes.querySelectorAll(':scope > .audit-pin').forEach((el) => el.remove())
+  const edges = new Map(g.edges.map((e) => [e.id, e]))
+  for (const group of lines.querySelectorAll('.edge:not(.ghost)')) {
+    const e = edges.get(group.dataset.id)
+    if (conflictFlags.has(e.id)) group.dataset.conflict = 'true'
+    if (supports(e)) group.dataset.effective = effective.get(e.from)
+    if (step) continue
+    const pin = reviewBadge(nodes, e.id, 'edgeId')
+    if (pin) {
+      const path = group.firstChild
+      const p = path.getPointAtLength(path.getTotalLength() / 2)
+      place(pin, { x: p.x - 11, y: p.y - 34 })
+    }
+  }
+  if (focal) setFocus(getNode(focal), true)
+}
+function highlight() {
+  els.forEach((el, k) => el.classList.toggle('selected', selected.has(k)))
+  redraw()
+}
+function edit(n, fresh = false) {
+  const el = els.get(n.id),
+    copy = el.querySelector('.copy')
+  editing = n
+  copy.replaceChildren()
+  const input = add(copy, 'textarea')
+  input.placeholder = '一句话'
+  input.value = n.text
+  input.rows = 1
+  input.focus()
+  input.select()
+  redraw()
+  function finish(ok) {
+    if (editing !== n) return
+    editing = null
+    const text = input.value.trim()
+    if (fresh) g.nodes.splice(g.nodes.indexOf(n), 1)
+    if (ok && text) {
+      if (!n.ghost) history()
+      n.text = text
+      n.skip = false
+      if (n.source && (n.ghost || n.tokens))
+        n.tokens = annotate(text, n.ghost ? request.raw : g.raw, n.source)
+      else delete n.tokens
+      if (fresh) g.nodes.push(...arrange([n], [], null, { x: n.x, y: n.y }))
+      if (n.ghost) retoken(n)
+      if (!n.ghost) save()
+    }
+    render()
+  }
+  input.onblur = () => finish(true)
+  input.onkeydown = (e) => {
+    e.stopPropagation()
+    if (!e.isComposing && ['Enter', 'Escape'].includes(e.key) && !e.shiftKey) {
+      e.preventDefault()
+      finish(e.key === 'Enter')
+    }
+  }
+}
+function track(move, done) {
+  const up = (e) => {
+    window.removeEventListener('pointermove', move)
+    done(e)
+  }
+  window.addEventListener('pointermove', move)
+  window.addEventListener('pointerup', up, { once: true })
+}
+divider.onpointerdown = (e) => {
+  const was = drawer.hidden
+  track(
+    (p) => {
+      toggleDrawer(false)
+      drawer.style.width =
+        Math.min(innerWidth - 240, p.clientX) - drawer.offsetLeft + 'px'
+    },
+    (p) => {
+      if (Math.abs(e.clientX - p.clientX) < 3) toggleDrawer(!was)
+    },
+  )
+}
+const local = (e) => {
+  const r = main.getBoundingClientRect()
+  return [e.clientX - r.left, e.clientY - r.top]
+}
+const point = (e) => {
+  const [a, b] = local(e)
+  return [(a - x) / z, (b - y) / z]
+}
+main.onwheel = (e) => {
+  if (pan) {
+    e.preventDefault()
+    return
+  }
+  if (step === 1 || step === 2) return
+  if (editing) return
+  if (!request) storage.defer()
+  e.preventDefault()
+  const [a, b] = point(e),
+    [u, v] = local(e)
+  z = Math.max(0.2, Math.min(2, z * Math.exp(-e.deltaY * 0.0015)))
+  x = u - a * z
+  y = v - b * z
+  render()
+}
+function target(e) {
+  const el = document
+    .elementFromPoint(e.clientX, e.clientY)
+    ?.closest('.node:not(.ghost)')
+  els.forEach((n) => n.classList.toggle('target', n === el))
+  return el?.dataset.id
+}
+function connect(e, n) {
+  const port = e.target.getBoundingClientRect()
+  const [a, b] = point({
+    clientX: port.x + port.width / 2,
+    clientY: port.y + port.height / 2,
+  })
+  lines.insertAdjacentHTML(
+    'beforeend',
+    '<path stroke-linecap="round" stroke-linejoin="round" stroke="var(--focus)" fill="none" pointer-events="none"/>',
+  )
+  const line = lines.lastChild
+  track(
+    (p) => {
+      const [u, v] = point(p)
+      line.setAttribute(
+        'd',
+        'M' + a + ' ' + b + ' Q' + u + ' ' + b + ' ' + u + ' ' + v,
+      )
+      target(p)
+    },
+    (p) => {
+      const to = target(p)
+      line.remove()
+      els.forEach((el) => el.classList.remove('target'))
+      if (!to || to === n.id) return
+      reset()
+      edge = id()
+      change(() =>
+        g.edges.push({ id: edge, from: n.id, to, type: types[lastType] }),
+      )
+      showRelations(p)
+    },
+  )
+}
+function showRelations(p) {
+  const bounds = main.getBoundingClientRect()
+  const obstacles = [...main.querySelectorAll('.node,.rack,nav,.audit-pin')]
+    .map((el) => el.getBoundingClientRect())
+    .filter((r) => r.width && r.height)
+  // A free rectangle can slide up or left until it hits an obstacle or boundary.
+  for (const size of [128, 104, 80]) {
+    const minX = bounds.left + 8,
+      minY = bounds.top + 8,
+      maxX = bounds.right - size - 8,
+      maxY = bounds.bottom - size - 8
+    if (maxX < minX || maxY < minY) continue
+    const xs = [minX, maxX, p.clientX - size / 2],
+      ys = [minY, maxY, p.clientY - size / 2]
+    for (const r of obstacles) {
+      xs.push(r.right + 8, r.left - size - 8)
+      ys.push(r.bottom + 8, r.top - size - 8)
+    }
+    let closest = Infinity,
+      position
+    for (const x of xs) {
+      if (x < minX || x > maxX) continue
+      const column = obstacles.filter(
+        (r) => x < r.right + 8 && x + size + 8 > r.left,
+      )
+      for (const y of ys) {
+        if (y < minY || y > maxY) continue
+        const distance = Math.hypot(
+          x + size / 2 - p.clientX,
+          y + size / 2 - p.clientY,
+        )
+        if (
+          distance >= closest ||
+          column.some((r) => y < r.bottom + 8 && y + size + 8 > r.top)
+        )
+          continue
+        closest = distance
+        position = [x, y]
+      }
+    }
+    if (!position) continue
+    menu.style.setProperty('--diameter', size + 'px')
+    typeLabels.forEach((label, i) => {
+      const btn = button(
+        menu,
+        '',
+        () => setType(i),
+        i === lastType ? 'active' : '',
+      )
+      btn.innerHTML = sample(i)
+      const theta = (2 * Math.PI * i) / types.length
+      btn.style.left = 50 + 32 * Math.sin(theta) + '%'
+      btn.style.top = 50 - 32 * Math.cos(theta) + '%'
+      btn.setAttribute('aria-label', label)
+      btn.title = label
+    })
+    popup(...position, 'radial')
+    return
+  }
+}
+function setType(i) {
+  const e = getEdge()
+  if (!e) return
+  hide()
+  lastType = i
+  if (e.ghost) {
+    e.type = types[i]
+    e.skip = false
+    redraw()
+  } else if (e.type !== types[i]) change(() => (e.type = types[i]))
+}
+function flip() {
+  const e = getEdge()
+  if (!types.includes(e?.type) || symmetric(e?.type)) return
+  if (e?.ghost) {
+    ;[e.from, e.to] = [e.to, e.from]
+    e.skip = false
+    redraw()
+    return
+  }
+  if (e && !e.ghost)
+    change(() => {
+      ;[e.from, e.to] = [e.to, e.from]
+    })
+}
+function setKind(i) {
+  if (first()?.ghost) {
+    first().kind = kinds[i]
+    first().skip = false
+    render()
+    return
+  }
+  if (selected.size)
+    change(() => {
+      for (const k of selected) getNode(k).kind = kinds[i]
+    })
+}
+function remove() {
+  if (!selected.size && !edge && !asset) return
+  if (getEdge()?.ghost) {
+    getEdge().skip = true
+    redraw()
+    return
+  }
+  change(() => {
+    g.nodes = g.nodes.filter((n) => !selected.has(n.id))
+    g.edges = g.edges.filter(
+      (e) => e.id !== edge && !selected.has(e.from) && !selected.has(e.to),
+    )
+    g.assets = g.assets.filter((a) => a.id !== asset && !selected.has(a.node))
+    g.order = g.order.filter((k) => !selected.has(k))
+    reset()
+  })
+}
+let pan,
+  suppressRight = false
+function setSpace(active) {
+  if (!active && pan?.spaceDrag) endPan()
+  space = active
+  main.classList.toggle('grab', active)
+}
+function startPan(e) {
+  pan = {
+    spaceDrag: space && e.button === 0,
+    id: e.pointerId,
+    button: e.button,
+    target: e.target,
+    ox: x,
+    oy: y,
+    startX: e.clientX,
+    startY: e.clientY,
+    moved: false,
+  }
+  main.setPointerCapture(e.pointerId)
+  if (e.button === 2) suppressRight = true
+}
+function movePan(e) {
+  if (!pan || pan.id !== e.pointerId) return
+  const dx = e.clientX - pan.startX,
+    dy = e.clientY - pan.startY
+  if (!pan.moved) {
+    if (Math.hypot(dx, dy) < 3) return
+    pan.moved = true
+    main.classList.remove('following')
+    main.classList.add('panning')
+    stateBar.hidden = true
+    hide()
+  }
+  x = pan.ox + dx
+  y = pan.oy + dy
+  transform()
+}
+function endPan(e) {
+  if (!pan || (e && e.pointerId !== pan.id)) return
+  if (e?.type === 'pointerup') movePan(e)
+  const last = pan
+  pan = null
+  if (main.hasPointerCapture(last.id)) main.releasePointerCapture(last.id)
+  main.classList.remove('panning')
+  if (last.moved) {
+    chooseState()
+    if (!request) storage.defer()
+  } else if (e?.type === 'pointerup' && last.button === 2) {
+    contextMenu(last.target, e.clientX, e.clientY)
+  }
+}
+main.addEventListener('pointermove', movePan)
+for (const event of ['pointerup', 'pointercancel', 'lostpointercapture'])
+  main.addEventListener(event, endPan)
+// Chromium dispatches contextmenu on press or release depending on the OS.
+// Delay the app menu until release so a right drag never opens either menu.
+document.addEventListener(
+  'pointerdown',
+  () => {
+    suppressRight = false
+  },
+  true,
+)
+document.addEventListener(
+  'contextmenu',
+  (e) => {
+    if (suppressRight && e.button === 2) e.preventDefault()
+  },
+  true,
+)
+main.onpointerdown = (e) => {
+  if (
+    pan ||
+    e.button > 2 ||
+    e.target.closest('nav,textarea,input,[contenteditable],#review,.state-bar')
+  )
+    return
+  const blank = !e.target.closest('.node,.edge,.asset,button,.wiki')
+  const explicit = space || e.button === 1 || e.button === 2
+  if (!explicit && e.target.closest('button,.wiki')) return
+  clearFocus()
+  dismissSelection()
+  if (request && !explicit && !e.target.closest('.ghost') && !blank) return
+  e.preventDefault()
+  if (editing) {
+    document.activeElement.blur()
+    if (!blank && !explicit) return
+  }
+  raw.blur()
+  hide()
+  if (explicit || (blank && !e.shiftKey)) {
+    if (blank && !explicit && (selected.size || edge || asset)) {
+      reset()
+      highlight()
+    }
+    startPan(e)
+    return
+  }
+  if (request && blank) return
+  const dx = (p) => p.clientX - e.clientX,
+    dy = (p) => p.clientY - e.clientY
+  const a = e.target.closest('.asset')
+  if (a) return dragAsset(e, a)
+  const el = e.target.closest('.node'),
+    line = e.target.closest('.edge')
+  if (line) {
+    reset()
+    chooseState()
+    edge = line.dataset.id
+    const o = getEdge()
+    if (o.ghost) {
+      o.skip = !o.skip
+      line.classList.toggle('skip', o.skip)
+    }
+    lines
+      .querySelectorAll('.chosen')
+      .forEach((el) => el.classList.remove('chosen'))
+    line.classList.add('chosen')
+    if (o.note || g.edges.some((e) => e.note)) redraw()
+    if (o.type === 'state') showRelations(e)
+    return
+  }
+  if (el) {
+    const n = getNode(el.dataset.id)
+    if (n.ghost) {
+      reset()
+      selected.add(n.id)
+      n.skip = !n.skip
+      el.classList.toggle('skip', n.skip)
+      toolbar()
+      paint()
+      return
+    }
+    if (e.target.closest('.port')) return connect(e, n)
+    edge = asset = null
+    if (e.shiftKey && selected.has(n.id)) {
+      selected.delete(n.id)
+      highlight()
+      return
+    }
+    if (!e.shiftKey && !selected.has(n.id)) selected.clear()
+    selected.add(n.id)
+    highlight()
+    const initial = [...selected].map((k) => ({ ...getNode(k) }))
+    let moved = false
+    track(
+      (p) => {
+        if (!moved && Math.hypot(dx(p), dy(p)) < 3) return
+        if (!moved) history()
+        moved = true
+        main.classList.add('drag')
+        for (const o of initial) {
+          const n = getNode(o.id),
+            elem = els.get(o.id)
+          n.x = snap(o.x + dx(p) / z)
+          n.y = snap(o.y + dy(p) / z)
+          place(elem, n)
+          elem.classList.add('moving')
+        }
+        redraw()
+      },
+      () => {
+        if (moved) {
+          main.classList.remove('drag')
+          render()
+          save()
+        }
+      },
+    )
+    return
+  }
+  reset()
+  highlight()
+  const [a0, b0] = local(e),
+    box = $('#box')
+  track(
+    (p) => {
+      const l = Math.min(a0, a0 + dx(p)),
+        t = Math.min(b0, local(p)[1]),
+        w = Math.abs(dx(p)),
+        h = Math.abs(dy(p))
+      box.hidden = false
+      place(box, { x: l, y: t })
+      box.style.width = w + 'px'
+      box.style.height = h + 'px'
+      selected.clear()
+      for (const n of g.nodes) {
+        const el = els.get(n.id),
+          u = n.x * z + x,
+          v = n.y * z + y
+        if (
+          u < l + w &&
+          v < t + h &&
+          u + el.offsetWidth * z > l &&
+          v + el.offsetHeight * z > t
+        )
+          selected.add(n.id)
+      }
+      highlight()
+    },
+    () => (box.hidden = true),
+  )
+}
+main.ondblclick = (e) => {
+  if (space || pan) return
+  if (request && !e.target.closest('.node.ghost')) return
+  if (e.target.closest('nav,.asset,textarea,button') || editing) return
+  const node = e.target.closest('.node')
+  if (node) return edit(getNode(node.dataset.id))
+  if (e.target.closest('.edge') || getEdge()) {
+    const o = getEdge()
+    if (!o || o.ghost) return
+    hide()
+    const input = add(menu, 'input')
+    input.value = o.note || ''
+    const commit = () => {
+      const note = input.value
+      hide()
+      change(() => (o.note = note))
+    }
+    input.onkeydown = (p) => {
+      if (p.key === 'Enter') commit()
+    }
+    popup(e.clientX, e.clientY)
+    input.focus()
+    return
+  }
+  if (preview) return
+  const [u, v] = point(e),
+    n = { id: id(), text: '', kind: 'statement', x: snap(u), y: snap(v) }
+  reset()
+  g.nodes.push(n)
+  render()
+  edit(n, true)
+}
+main.oncontextmenu = (e) => {
+  if (
+    e.defaultPrevented ||
+    e.target.closest('textarea,input,[contenteditable]')
+  )
+    return
+  e.preventDefault()
+  contextMenu(e.target, e.clientX, e.clientY)
+}
+function contextMenu(target, px, py) {
+  if (step) return
+  const el = target.closest('.node,.edge,.asset')
+  if (!el || el.classList.contains('ghost')) return
+  raw.blur()
+  reset()
+  const item = (label, fn) =>
+    button(menu, label, () => {
+      hide()
+      fn()
+    })
+  if (el.classList.contains('node')) {
+    selected.add(el.dataset.id)
+    ;['陈述', '否定', '张力'].forEach((l, i) => item(l, () => setKind(i)))
+    item('再拆', () => split())
+    item('原文', () => reveal(first()))
+  } else if (el.classList.contains('edge')) {
+    edge = el.dataset.id
+    typeLabels.forEach((l, i) => item(l, () => setType(i)))
+    if (types.includes(getEdge()?.type) && !symmetric(getEdge()?.type))
+      item('翻转', flip)
+  } else asset = el.dataset.id
+  item('删除', remove)
+  highlight()
+  popup(px, py)
+}
+function satellite(parent, a) {
+  const el = add(parent, 'div', 'asset ' + a.kind + (a.node ? '' : ' loose'))
+  el.dataset.id = a.id
+  if (!a.node) place(el, a)
+  if (a.kind === 'text') add(el, 'span', '', a.text)
+  else {
+    const img = add(el, 'img')
+    io.loadAsset(img, a.file)
+    if (a.kind === 'sketch')
+      el.insertAdjacentHTML(
+        'beforeend',
+        '<svg viewBox="0 0 32 32"><path d="M1 2L16 1L31 2L30 17L31 31L15 30L1 31L2 21Z"/></svg>',
+      )
+  }
+  if (parent === menu) el.onclick = (e) => showAsset(a, e)
+}
+function showAsset(a, e) {
+  reset()
+  asset = a.id
+  if (a.kind === 'text') add(menu, 'div', '', a.text)
+  else {
+    const img = add(menu, 'img')
+    img.onload = () => {
+      if (img.isConnected) popup(e.clientX, e.clientY)
+    }
+    io.loadAsset(img, a.file)
+  }
+  popup(e.clientX, e.clientY)
+}
+function dragAsset(e, el) {
+  const a = g.assets.find((a) => a.id === el.dataset.id)
+  let moved = false
+  const r = el.getBoundingClientRect()
+  track(
+    (p) => {
+      if (Math.hypot(p.clientX - e.clientX, p.clientY - e.clientY) < 4) return
+      moved = true
+      el.style.pointerEvents = 'none'
+      el.style.transform =
+        'translate(' +
+        (p.clientX - e.clientX) / z +
+        'px,' +
+        (p.clientY - e.clientY) / z +
+        'px)'
+      target(p)
+    },
+    (p) => {
+      if (!moved) return showAsset(a, p)
+      const node = target(p),
+        [u, v] = point(p)
+      change(() =>
+        Object.assign(a, {
+          node,
+          x: snap(u - (e.clientX - r.x) / z),
+          y: snap(v - (e.clientY - r.y) / z),
+        }),
+      )
+    },
+  )
+}
+async function attach(data, kind, node, coords = [(80 - x) / z, (80 - y) / z]) {
+  const a = { id: id(), kind, node, x: snap(coords[0]), y: snap(coords[1]) },
+    owner = name
+  uploads++
+  try {
+    if (typeof data === 'string') a.text = data
+    else {
+      const ext = {
+        'image/jpeg': 'jpg',
+        'image/png': 'png',
+        'image/webp': 'webp',
+        'image/gif': 'gif',
+      }[data.type]
+      if (!ext) return
+      a.file = a.id + '.' + ext
+      await io.putAsset(a.file, data)
+    }
+    if (owner === name) {
+      if (a.node && !g.nodes.some((n) => n.id === a.node)) delete a.node
+      change(() => g.assets.push(a))
+    }
+  } catch {
+    retryUploads.push([data, kind, node, [...coords]])
+    toolbar()
+  } finally {
+    uploads--
+  }
+}
+main.ondragover = (e) => {
+  e.preventDefault()
+  target(e)
+}
+main.ondragleave = () => els.forEach((el) => el.classList.remove('target'))
+main.ondrop = async (e) => {
+  e.preventDefault()
+  const node = target(e),
+    coords = point(e)
+  els.forEach((el) => el.classList.remove('target'))
+  for (const file of e.dataTransfer.files) {
+    if (file.type.startsWith('text/') || file.name.endsWith('.md'))
+      await attach(await file.text(), 'text', node, coords)
+    else
+      await attach(
+        file,
+        /截图|screenshot/i.test(file.name) ? 'screen' : 'image',
+        node,
+        coords,
+      )
+    coords[0] += 80
+  }
+}
+document.onpaste = (e) => {
+  if (step) return
+  if (e.target.matches('textarea,input') && !e.clipboardData.files.length)
+    return
+  e.preventDefault()
+  const node = first()?.id
+  if (e.clipboardData.files.length)
+    for (const f of e.clipboardData.files) attach(f, 'screen', node)
+  else attach(e.clipboardData.getData('text/plain'), 'text', node)
+}
+function sketch() {
+  const n = first()
+  if (!n) return
+  hide()
+  const c = add(menu, 'canvas')
+  c.width = 400
+  c.height = 280
+  const ctx = c.getContext('2d')
+  ctx.strokeStyle = getComputedStyle(main).color
+  ctx.lineWidth = 2
+  c.onpointerdown = (e) => {
+    ctx.beginPath()
+    ctx.moveTo(e.offsetX, e.offsetY)
+    track(
+      (p) => {
+        const r = c.getBoundingClientRect()
+        ctx.lineTo(p.clientX - r.left, p.clientY - r.top)
+        ctx.stroke()
+      },
+      () => {},
+    )
+  }
+  button(menu, '采纳', () => {
+    c.toBlob((blob) => attach(blob, 'sketch', n.id))
+    hide()
+  })
+  const r = els.get(n.id).getBoundingClientRect()
+  popup(r.right + 8, r.top)
+}
+function toggleOutline() {
+  panel.hidden = !panel.hidden
+  scope = selected.size ? new Set(selected) : null
+  renderOutline()
+}
+function ordered() {
+  return outline({
+    ...g,
+    nodes: g.nodes.filter((n) => !scope || panel.hidden || scope.has(n.id)),
+  })
+}
+let sourceMode = false
+function toggleSource() {
+  sourceMode = !sourceMode
+  renderOutline()
+}
+function renderOutline() {
+  panel.replaceChildren()
+  if (panel.hidden) return
+  const list = ordered()
+  if (!list.length) return
+  const tools = add(panel, 'header')
+  const toggle = button(
+    tools,
+    '',
+    toggleSource,
+    'source' + (sourceMode ? ' active' : ''),
+  )
+  toggle.setAttribute('aria-label', '源码')
+  toggle.setAttribute('aria-pressed', String(sourceMode))
+  toggle.innerHTML =
+    '<svg width="18" height="16" viewBox="0 0 18 16" stroke="currentColor" fill="none" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4L1 8L5 12M13 4L17 8L13 12M11 2L7 14"/></svg>'
+  const copy = button(tools, '复制', async () => {
+    try {
+      await navigator.clipboard.writeText(markdown(g, list))
+      copy.textContent = '已复制'
+      setTimeout(() => (copy.textContent = '复制'), 1500)
+    } catch {
+      sourceMode = true
+      renderOutline()
+      const selection = getSelection()
+      selection.selectAllChildren(panel.querySelector('pre'))
+    }
+  })
+  if (sourceMode) {
+    add(panel, 'pre', '', markdown(g, list))
+    return
+  }
+  let prev
+  for (const [index, n] of list.entries()) {
+    if (prev && prev !== n.kind) add(panel, 'hr')
+    prev = n.kind
+    const chapter = !n.depth && list[index + 1]?.depth > 0
+    const row = add(panel, 'div', 'row' + (chapter ? ' chapter' : ''))
+    row.dataset.kind = n.kind
+    row.style.marginLeft = Math.min(8, Math.max(0, n.depth - 1)) * 16 + 'px'
+    inline(add(row, chapter ? 'h2' : 'span'), n.text)
+    for (const a of g.assets.filter((a) => a.node === n.id)) {
+      if (a.kind === 'text') inline(add(row, 'blockquote'), a.text)
+      else
+        add(add(row, 'div', 'attachment'), 'span', 'file', 'assets/' + a.file)
+    }
+    row.draggable = true
+    row.ondragstart = (e) => e.dataTransfer.setData('text/plain', n.id)
+    row.ondragover = (e) => e.preventDefault()
+    row.ondrop = (e) => {
+      e.preventDefault()
+      const k = e.dataTransfer.getData('text/plain')
+      if (getNode(k)?.kind !== n.kind) return
+      const order = outline(g).map((o) => o.id)
+      const i = order.indexOf(n.id)
+      order.splice(order.indexOf(k), 1)
+      order.splice(i, 0, k)
+      change(() => (g.order = order))
+      const el = els.get(k)
+      el.classList.add('flash')
+      setTimeout(() => el.classList.remove('flash'), 600)
+    }
+  }
+}
+async function download() {
+  const result = await io.exportMarkdown(name, markdown(g, ordered()))
+  if (result?.status === 'cancelled') return
+  exported = true
+  toolbar()
+  setTimeout(() => {
+    exported = false
+    toolbar()
+  }, 1500)
+}
+document.addEventListener(
+  'pointerdown',
+  (e) => {
+    if (!drawer.contains(e.target) && e.target !== extract) dismissSelection()
+    if (!menu.contains(e.target)) hide()
+  },
+  true,
+)
+document.onkeyup = (e) => {
+  if (e.code === 'Space') setSpace(false)
+}
+window.onblur = () => {
+  setSpace(false)
+  endPan()
+  suppressRight = false
+}
+document.addEventListener('focusin', (e) => {
+  if (e.target.matches('input,textarea') || e.target.isContentEditable)
+    setSpace(false)
+})
+document.onkeydown = (e) => {
+  if (
+    e.isComposing ||
+    editing ||
+    (library.contains(e.target) && !(e.ctrlKey && e.key === 'p'))
+  )
+    return
+  const k = e.key.toLowerCase(),
+    ctrl = e.ctrlKey || e.metaKey
+  if (k === 'escape' && !menu.hidden) {
+    hide()
+    return
+  }
+  if (menu.contains(e.target)) return
+  if (e.code === 'Space') {
+    if (
+      e.target.matches('input,textarea') ||
+      e.target.isContentEditable ||
+      ctrl ||
+      e.altKey
+    )
+      return
+    e.preventDefault()
+    setSpace(true)
+    return
+  }
+  if (ctrl && e.shiftKey && k === 'a' && !request) {
+    e.preventDefault()
+    runAudit()
+    return
+  }
+  if (request && k === 'escape') {
+    e.preventDefault()
+    discard()
+    return
+  }
+  if (step === 1 || step === 2) return
+  if (
+    !request &&
+    ctrl &&
+    e.shiftKey &&
+    (e.code === 'Backslash' || k === '|' || k === '\\')
+  ) {
+    e.preventDefault()
+    makeNode()
+    return
+  }
+  if (k === 'escape' && !extract.hidden) {
+    dismissSelection()
+    getSelection().removeAllRanges()
+    raw.setSelectionRange(raw.selectionEnd, raw.selectionEnd)
+    return
+  }
+  if (step === 3) {
+    if (ctrl || busy) return
+
+    if (k === 'enter' && !failed && preview.nodes.some((n) => !n.skip)) {
+      e.preventDefault()
+      accept()
+    }
+    if (k === 'r') advance(3)
+    if (k === 'f') flip()
+    if (/^[1-5]$/.test(k)) setType(+k - 1)
+    if ('snt'.includes(k)) setKind('snt'.indexOf(k))
+    return
+  }
+  if (ctrl && e.shiftKey && k === 'm' && !panel.hidden) {
+    e.preventDefault()
+    toggleSource()
+    return
+  }
+  if (ctrl && ['enter', 'o', 'p', '\\', 'j'].includes(k)) {
+    e.preventDefault()
+    if (k === 'enter' && !preview) split()
+    if (k === 'o') toggleOutline()
+    if (k === 'p') picker()
+    if (k === '\\') toggleDrawer()
+    if (k === 'j') reveal(first())
+    return
+  }
+  if (e.target === raw && !raw.readOnly) return
+  if (ctrl) {
+    if (k === 'z') {
+      e.preventDefault()
+      e.shiftKey ? restore(redo, undo) : restore(undo, redo)
+    }
+    return
+  }
+
+  if (k === 'escape') {
+    reset()
+    render()
+  }
+  if (k === 'delete') remove()
+  if ('snt'.includes(k)) setKind('snt'.indexOf(k))
+  if (k === 'f') flip()
+  if (k === 'd') sketch()
+  if (/^[1-5]$/.test(k)) setType(+k - 1)
+}
+
+const library = $('#library'),
+  list = $('#library-list'),
+  search = $('#library input'),
+  statusLine = $('#library-status')
+let libraryButton,
+  entries = [],
+  listing = 0
+const icons = {
+  folder: 'M2 6V4h7l2 2h11v14H2z M2 10h20',
+  edit: 'M4 16 16 4l4 4-12 12H4z M14 6l4 4',
+  trash: 'M3 6h18 M9 6V3h6v3 M6 6l1 15h10l1-15 M10 10v7 M14 10v7',
+}
+function icon(parent, key, label, fn) {
+  const b = button(parent, '', fn, key)
+  b.title = label
+  b.setAttribute('aria-label', label)
+  b.innerHTML =
+    '<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"><path d="' +
+    icons[key] +
+    '"/></svg>'
+  return b
+}
+function updateLibraryTitle() {
+  libraryButton.querySelector('span').textContent =
+    name
+      ?.split('/')
+      .pop()
+      .replace(/-[0-9a-f-]{36}$/, '') || '笔记库'
+  libraryButton.title = '笔记库 · ' + (name || '')
+}
+async function flushNote() {
+  if (editing) document.activeElement.blur()
+  await storage.drain()
+  return !unsaved && !storage.pending && !uploads && !retryUploads.length
+}
+let operating = false
+async function operate(fn) {
+  if (operating) return
+  operating = true
+  document.body.inert = true
+  statusLine.textContent = ''
+  try {
+    if (!(await flushNote())) throw Error()
+    await fn()
+  } catch {
+    statusLine.textContent = '操作失败，请检查名称、目录或保存状态'
+  } finally {
+    operating = false
+    document.body.inert = false
+  }
+}
+async function refreshLibrary() {
+  const seq = ++listing
+  const data = await io.listNotes()
+  if (seq !== listing) return
+  entries = data || []
+  statusLine.textContent = data ? '' : '未设置笔记目录'
+  drawList()
+}
+function editName(row, old) {
+  row.replaceChildren()
+  const input = add(row, 'input', 'note-name')
+  input.placeholder = '子目录/新笔记'
+  input.value = old || ''
+  input.focus()
+  input.select()
+  input.onkeydown = (e) => {
+    if (e.isComposing) return
+    if (e.key === 'Escape') drawList()
+    if (e.key === 'Enter' && !input.disabled) {
+      const value = input.value.trim() || '未命名-' + id()
+      if (old && (!input.value.trim() || value === old)) return drawList()
+      input.disabled = true
+      operate(async () => {
+        const result = old
+          ? await io.renameNote(old, value)
+          : await io.createNote(value)
+        search.value = ''
+        if (old && old !== name) await refreshLibrary()
+        else await openNote(result.name)
+      }).finally(() => {
+        input.disabled = false
+        input.focus()
+      })
+    }
+  }
+}
+function drawList() {
+  list.replaceChildren()
+  const groups = new Map()
+  for (const n of entries) {
+    if (
+      ![n.name, n.title, n.preview]
+        .join(' ')
+        .toLowerCase()
+        .includes(search.value.toLowerCase())
+    )
+      continue
+    if (!groups.has(n.folder)) groups.set(n.folder, [])
+    groups.get(n.folder).push(n)
+  }
+  for (const [folder, items] of groups) {
+    if (folder || groups.size > 1)
+      add(list, 'div', 'folder-label', folder || '根目录')
+    for (const n of items) {
+      const row = add(
+        list,
+        'div',
+        'note-row' + (n.name === name ? ' current' : ''),
+      )
+      const open = button(
+        row,
+        n.name
+          .split('/')
+          .pop()
+          .replace(/-[0-9a-f-]{36}$/, '') + '.md',
+        () =>
+          operate(async () => {
+            await openNote(n.name)
+            if (innerWidth < 960) setLibrary(false)
+          }),
+        'note-link',
+      )
+      open.title = n.name + '.md\n' + n.preview
+      if (io.editor && n.name === name) continue
+      icon(row, 'edit', '重命名', () => editName(row, n.name))
+      const trash = icon(row, 'trash', '移入回收站', () => {
+        if (trash.textContent !== '删?') {
+          trash.textContent = '删?'
+          row.classList.add('confirm')
+          setTimeout(() => {
+            if (row.isConnected && row.contains(trash)) drawList()
+          }, 4000)
+          return
+        }
+        operate(async () => {
+          const next = entries.find((item) => item.name !== n.name)?.name
+          await io.deleteNote(n.name)
+          if (name === n.name) {
+            name = null
+            await openNote(next || '未命名-' + id())
+          } else await refreshLibrary()
+        })
+      })
+    }
+  }
+}
+function setLibrary(open) {
+  library.hidden = !open
+  libraryButton.setAttribute('aria-expanded', String(open))
+  if (io.host === 'orca') io.setLibraryOpen(open).catch(() => {})
+  else
+    try {
+      localStorage.setItem('libraryOpen', String(open))
+    } catch {}
+  if (open) {
+    hide()
+    refreshLibrary().catch(() => {
+      statusLine.textContent = '无法打开笔记库'
+    })
+  }
+}
+async function initLibrary() {
+  const bar = $('.host-bar') || add(document.body, 'header', 'web-bar')
+  libraryButton = icon(bar, 'folder', '笔记库', () =>
+    setLibrary(library.hidden),
+  )
+  bar.prepend(libraryButton)
+  add(libraryButton, 'span')
+  updateLibraryTitle()
+  libraryButton.setAttribute('aria-expanded', 'false')
+  search.oninput = drawList
+  $('#new-note').onclick = () => {
+    drawList()
+    const row = add(list, 'div', 'note-row')
+    list.prepend(row)
+    list.scrollTop = 0
+    editName(row)
+  }
+  const footer = $('#library-footer')
+  templates.forEach(([title], index) =>
+    button(footer, title, () =>
+      operate(async () => openNote((await io.createFromTemplate(index)).name)),
+    ),
+  )
+  if (io.pickVault) {
+    const row = add(footer, 'div', 'vault-dir')
+    add(row, 'span', '', io.dir)
+    button(row, '换库', () =>
+      operate(async () => {
+        if (await io.pickVault()) location.reload()
+      }),
+    )
+  }
+  try {
+    if (
+      io.host === 'orca'
+        ? await io.getLibraryOpen()
+        : localStorage.getItem('libraryOpen') === 'true'
+    )
+      setLibrary(true)
+  } catch {}
+}
+let hostTitle
+async function start() {
+  if (io.embedded) {
+    document.body.classList.add('no-note')
+    if (io.host === 'desktop') document.body.classList.add('desktop')
+    const bar = add(document.body, 'header', 'host-bar')
+    hostTitle = button(bar, '笔记', picker)
+    button(bar, '原文', () => {
+      if (!panel.hidden) toggleOutline()
+      toggleDrawer()
+    })
+    if (io.host === 'orca' && !io.editor)
+      button(bar, '编辑器', async () => {
+        if (!name) return
+        await storage.drain()
+        if (!storage.pending) await io.openInEditor(name)
+      })
+    io.onCommand(async (op, value) => {
+      if (op === 'replace' && name) {
+        const data = io.combine(value, g)
+        g = data
+        reset()
+        undo = []
+        redo = []
+        render()
+      }
+      if (op === 'picker') picker()
+      if (op === 'sample' && !io.editor) openNote('sample')
+      if (op === 'audit' && value === name) {
+        audit = await io.currentAudit(name)
+        render()
+      }
+    })
+  }
+  window.frictionDesktop?.onClose(async () => {
+    const ok = !operating && (await flushNote())
+    window.frictionDesktop.closed(ok)
+  })
+  const initial = await io.start()
+  await initLibrary()
+  if (initial) await openNote(initial)
+  else if (library.hidden) await picker()
+}
+start().catch(() => {
+  unsaved = true
+  toolbar()
+})

@@ -132,7 +132,7 @@ function decorate(line, i) {
     )
   }
 }
-function intersects(a, b, r) {
+export function intersects(a, b, r) {
   let t = 0,
     u = 1
   for (let i = 0; i < 2; i++) {
@@ -239,14 +239,155 @@ export function endpoints(boxes, edges, tiny = false) {
   }
   return links
 }
+
+// Search channels along obstacle boundaries only when the central dogleg is blocked.
+function orthogonal(s, t, axis, rects) {
+  const clear = (a, b) => !rects.some((r) => intersects(a, b, r))
+  const mid = (s[axis] + t[axis]) / 2
+  const p = [...s],
+    q = [...t]
+  p[axis] = q[axis] = mid
+  if (clear(s, p) && clear(p, q) && clear(q, t)) return [s, p, q, t]
+  const axes = [0, 1].map((k) =>
+    [
+      ...new Set([
+        s[k],
+        t[k],
+        ...rects.flatMap((r) => [r[k] - 6, r[k + 2] + 6]),
+      ]),
+    ].sort((a, b) => a - b),
+  )
+  const queue = [{ point: s, cost: 0 }],
+    best = new Set()
+  while (queue.length) {
+    queue.sort((a, b) => b.score - a.score)
+    const current = queue.pop(),
+      a = current.point
+    if (best.has(String(a))) continue
+    best.add(String(a))
+    if (a[0] === t[0] && a[1] === t[1]) {
+      const result = []
+      for (let c = current; c; c = c.prev) result.unshift(c.point)
+      return result
+    }
+    for (const k of [axis, 1 - axis]) {
+      const i = axes[k].indexOf(a[k])
+      for (const step of [-1, 1]) {
+        const b = [...a]
+        b[k] = axes[k][i + step]
+        if (b[k] === undefined || best.has(String(b)) || !clear(a, b)) continue
+        const cost =
+          current.cost +
+          Math.abs(a[k] - b[k]) +
+          (current.prev && current.axis !== k ? 24 : 0)
+        queue.push({
+          point: b,
+          prev: current,
+          axis: k,
+          cost,
+          score: cost + Math.abs(b[0] - t[0]) + Math.abs(b[1] - t[1]),
+        })
+      }
+    }
+  }
+  return [s, p, q, t]
+}
+function rounded(points, radius) {
+  const pts = []
+  for (const p of points) {
+    const a = pts.at(-2),
+      b = pts.at(-1)
+    if (b && p[0] === b[0] && p[1] === b[1]) continue
+    if (a && [0, 1].some((k) => a[k] === b[k] && b[k] === p[k])) pts.pop()
+    pts.push(p)
+  }
+  let d = 'M' + pts[0]
+  for (let i = 1; i < pts.length - 1; i++) {
+    const c = pts[i],
+      distance = (p) => Math.hypot(p[0] - c[0], p[1] - c[1])
+    const r = Math.min(
+      radius,
+      distance(pts[i - 1]) / 2,
+      distance(pts[i + 1]) / 2,
+    )
+    const near = (p) => c.map((n, k) => n + ((p[k] - n) * r) / distance(p))
+    d += ' L' + near(pts[i - 1]) + ' Q' + c + ' ' + near(pts[i + 1])
+  }
+  return d + ' L ' + pts.at(-1)
+}
+
+export function marquee(boxes, edges, rect, hits) {
+  const nodes = new Set(
+    [...boxes]
+      .filter(
+        ([, r]) =>
+          r[0] <= rect[2] &&
+          r[2] >= rect[0] &&
+          r[1] <= rect[3] &&
+          r[3] >= rect[1],
+      )
+      .map(([id]) => id),
+  )
+  const links = new Set(
+    edges
+      .filter((e) => (nodes.has(e.from) && nodes.has(e.to)) || hits(e.id, rect))
+      .map((e) => e.id),
+  )
+  return { nodes, links }
+}
+
+export function pathHits(path, rect) {
+  const box = path.getBBox?.()
+  if (
+    box &&
+    (box.x > rect[2] ||
+      box.y > rect[3] ||
+      box.x + box.width < rect[0] ||
+      box.y + box.height < rect[1])
+  )
+    return false
+  const len = path.getTotalLength()
+  const at = (t) => {
+    const p = path.getPointAtLength(t)
+    return [p.x, p.y]
+  }
+  let a = at(0)
+  for (let t = 4; t < len + 4; t += 4) {
+    const b = at(Math.min(t, len))
+    if (intersects(a, b, rect)) return true
+    a = b
+  }
+  return false
+}
 // Path anchors include the marker overhang and round stroke caps.
-export function route(a, b, rects, shift, link, i) {
+export function route(a, b, rects, shift, link, i, shape = 'elbow') {
   const axis = link.horizontal ? 0 : 1
   const sign = link.s[axis] === a[axis] ? -1 : 1
   const advance = (point, d) =>
     point.map((v, k) => (k === axis ? v + d * sign : v))
   const s = advance(link.s, i === 2 ? 11.7 : 3 + width[i] / 2)
   const t = advance(link.t, -[11.3, 5.5, 5.5, 4.75, 5, 4.75][i])
+  if (shape === 'straight') return 'M' + s + ' L ' + t
+  if (shape === 'elbow') {
+    const gap = (t[axis] - s[axis]) * sign
+    const padded = rects.map(([x, y, u, v]) => [x - 5, y - 5, u + 5, v + 5])
+    function handle(point, direction) {
+      let length = Math.max(0, Math.min(28, gap / 2))
+      for (const r of padded) {
+        if (point[1 - axis] < r[1 - axis] || point[1 - axis] > r[3 - axis])
+          continue
+        const distance =
+          (r[axis + (direction * sign > 0 ? 0 : 2)] - point[axis]) *
+          direction *
+          sign
+        if (distance > 0) length = Math.min(length, Math.max(0, distance - 1))
+      }
+      return advance(point, length * direction)
+    }
+    const start = handle(s, 1),
+      end = handle(t, -1)
+    return rounded([s, ...orthogonal(start, end, axis, padded), t], 9)
+  }
   const arm = Math.min(
     140,
     Math.max(36, Math.hypot(t[0] - s[0], t[1] - s[1]) * 0.38),
@@ -332,16 +473,17 @@ export function draw(svg, els, edges, chosen) {
     const desired = center + 14 * (group.indexOf(e) - (group.length - 1) / 2)
     const shift = (desired - midpoint(link)) / 0.75
     const i = types.includes(e.type) ? types.indexOf(e.type) : 5
-    const d = route(a, b, [...boxes.values()], shift, link, i)
+    const d = route(a, b, [...boxes.values()], shift, link, i, e.shape)
     const color = 'var(--' + colors[i] + ')'
     svg.insertAdjacentHTML(
       'beforeend',
-      `<g class="edge ${chosen === e.id ? 'chosen' : ''} ${e.ghost ? 'ghost' : ''} ${e.skip ? 'skip' : ''}" aria-label="${typeLabels[i] || '旧版关系'}">${path(d, i)}<path d="${d}" fill="none" stroke="transparent" stroke-width="14"/></g>`,
+      `<g class="edge ${chosen.has(e.id) ? 'chosen' : ''} ${e.ghost ? 'ghost' : ''} ${e.skip ? 'skip' : ''}" aria-label="${typeLabels[i] || '旧版关系'}">${path(d, i)}<path d="${d}" fill="none" stroke="transparent" stroke-width="14"/></g>`,
     )
     const g = svg.lastChild,
       line = g.firstChild,
       m = line.getPointAtLength(line.getTotalLength() / 2)
     g.dataset.id = e.id
+    g.dataset.shape = e.shape ?? 'elbow'
     const halo = line.cloneNode()
     halo.removeAttribute('marker-start')
     halo.removeAttribute('marker-end')
@@ -354,7 +496,7 @@ export function draw(svg, els, edges, chosen) {
       'beforeend',
       `<g transform="translate(${m.x} ${m.y})"><g class="badge"><circle r="10" fill="var(--surface)" stroke="${color}"/><text y="4" text-anchor="middle" fill="${color}">${'因序若=≠旧'[i]}</text></g>${e.note ? '<circle class="hint" r="2" stroke="var(--canvas)" stroke-width="2" paint-order="stroke" fill="' + color + '"/>' : ''}</g>`,
     )
-    if (chosen === e.id && e.note) {
+    if (e.note) {
       g.lastChild.insertAdjacentHTML(
         'beforeend',
         '<text class="note" y="28" text-anchor="middle" fill="var(--ink)"></text>',

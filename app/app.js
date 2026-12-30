@@ -1,9 +1,11 @@
 import './session.js'
 import { transport as io } from './transport.js'
 import { propagate, conflicts, ownState, supports, templates } from './logic.js'
-import { incrementalLayout } from './layout.js'
+import { incrementalLayout, autoArrange, translate } from './layout.js'
 import {
   autosave,
+  swapSnapshot,
+  shapes,
   types,
   typeLabels,
   symmetric,
@@ -15,7 +17,7 @@ import {
   outline,
   markdown,
 } from './model.js'
-import { draw, sample } from './lines.js'
+import { draw, sample, marquee, pathHits } from './lines.js'
 const $ = (s) => document.querySelector(s)
 const raw = $('#raw'),
   mirror = $('#mirror'),
@@ -74,6 +76,7 @@ function applyReplacement() {
   g = io.combine(replacement, g)
   replacement = null
   selected.clear()
+  chosen.clear()
   edge = asset = null
   if (!menu.contains(document.activeElement)) hide()
   undo = []
@@ -83,6 +86,8 @@ function applyReplacement() {
 let name,
   g = blank(),
   selected = new Set(),
+  chosen = new Set(),
+  selecting = false,
   edge,
   asset,
   preview,
@@ -137,11 +142,12 @@ const storage = autosave(
 const { save } = storage
 function reset() {
   selected.clear()
+  chosen.clear()
   edge = asset = null
   hide()
 }
-function history() {
-  undo.push(structuredClone(g))
+function history(camera) {
+  undo.push({ graph: structuredClone(g), camera })
   if (undo.length > 80) undo.shift()
   redo = []
 }
@@ -153,8 +159,9 @@ function change(fn) {
 }
 function restore(from, to) {
   if (!from.length) return
-  to.push(g)
-  g = from.pop()
+  const snapshot = swapSnapshot(from, to, g, { x, y, z })
+  g = snapshot.graph
+  if (snapshot.camera) ({ x, y, z } = snapshot.camera)
   cancel()
   reset()
   raw.value = g.raw
@@ -175,7 +182,7 @@ function cancel() {
   preview = request = null
   raw.readOnly = false
 }
-async function openNote(key) {
+async function openNote(key, template = false) {
   if (composing || uploads || retryUploads.length) return
   if (io.editor && name && key !== name) {
     if (!(await flushNote())) return
@@ -217,6 +224,13 @@ async function openNote(key) {
   updateLibraryTitle()
   if (!library.hidden) await refreshLibrary()
   render()
+  if (template || g.view?.newTemplate) {
+    const incoming = g.nodes
+    g.nodes = []
+    g.nodes = arrange(incoming)
+    render()
+    save()
+  }
   if (!composing && !drawer.hidden && !io.embedded) raw.focus()
 }
 function hide() {
@@ -262,7 +276,7 @@ async function picker() {
       button(group, title, async () => {
         hide()
         const result = await io.createFromTemplate(index)
-        await openNote(result.name)
+        await openNote(result.name, true)
       })
     })
   }
@@ -686,28 +700,103 @@ function follow(items, focus = false) {
   follow.timer = setTimeout(() => main.classList.remove('following'), 230)
   if (!request) storage.defer()
 }
-function arrange(incoming, edges = [], anchor, origin) {
-  const measured = g.nodes.concat(incoming).map((n) => {
+function viewport() {
+  const r = main.getBoundingClientRect(),
+    b = nav.getBoundingClientRect()
+  return {
+    x,
+    y,
+    z,
+    width: r.width,
+    height: r.height,
+    bar: {
+      left: b.left - r.left,
+      right: b.right - r.left,
+      top: b.top - r.top,
+      bottom: b.bottom - r.top,
+    },
+  }
+}
+function measureNodes(incoming = [], edges = g.edges) {
+  return g.nodes.concat(incoming).map((n) => {
     const existing = z >= 0.7 && !incoming.includes(n) && els.get(n.id)
     const el = existing || add(main, 'div', 'node probe ' + n.kind)
-    if (!existing) inline(add(el, 'div', 'copy'), n.text)
+    if (!existing) {
+      const copy = add(el, 'div', 'copy')
+      if (n.text) inline(copy, n.text)
+      else add(copy, 'textarea').rows = 1
+      if (edges.filter((e) => e.to === n.id && supports(e)).length >= 2)
+        add(el, 'span', 'gate')
+    }
     const result = { ...n, width: el.offsetWidth, height: el.offsetHeight }
     if (!existing) el.remove()
     return result
   })
+}
+function arrange(incoming, edges = [], anchor) {
+  const links = g.edges.concat(edges)
   const placed = incrementalLayout({
-    nodes: measured,
-    edges: g.edges.concat(edges),
+    nodes: measureNodes(incoming, links),
+    edges: links,
     assets: g.assets,
     lockedIds: g.nodes.map((n) => n.id),
     newIds: incoming.map((n) => n.id),
     anchorId: anchor,
-    origin,
+    viewport: viewport(),
   })
   return incoming.map((n, i) => {
     const { x, y } = placed[g.nodes.length + i]
     return { ...n, x, y }
   })
+}
+function newNode(coords) {
+  if (request || composing) return
+  document.activeElement.blur()
+  const anchor = first()?.id
+  reset()
+  const n = { id: id(), kind: 'statement', text: '' }
+  const node = coords ? Object.assign(n, coords) : arrange([n], [], anchor)[0]
+  g.nodes.push(node)
+  render()
+  if (!coords) follow([node])
+  edit(node, true, !coords, anchor)
+}
+function tidy() {
+  if (!g.nodes.length || request || composing) return
+  document.activeElement.blur()
+  reset()
+  clearFocus()
+  const measured = measureNodes()
+  const layout = autoArrange(measured, g.edges, g.assets)
+  const { width, bar } = viewport()
+  const right = Math.max(
+    ...layout.map(
+      (n) =>
+        n.x +
+        Math.max(
+          n.width,
+          els.get(n.id).querySelector('.rack')?.offsetWidth || 0,
+        ),
+    ),
+  )
+  const bottom = Math.max(
+    ...layout.map(
+      (n) => n.y + n.height + (els.get(n.id).querySelector('.rack') ? 40 : 0),
+    ),
+  )
+  history({ x, y, z })
+  layout.forEach(({ x, y }, i) => Object.assign(g.nodes[i], { x, y }))
+  z = Math.max(
+    0.45,
+    Math.min(1.05, (width - 48) / (right - 48), (bar.top - 48) / (bottom - 48)),
+  )
+  x = (width - (right + 48) * z) / 2
+  y = (bar.top - (bottom + 48) * z) / 2
+  main.classList.add('following')
+  clearTimeout(follow.timer)
+  follow.timer = setTimeout(() => main.classList.remove('following'), 230)
+  render()
+  save()
 }
 function makeNode() {
   const source = selectionRange()
@@ -938,7 +1027,8 @@ function chooseState() {
   stateBar.replaceChildren()
   stateBar.hidden = true
   const n = first()
-  if (!n || selected.size !== 1 || request || editing || z < 0.4) return
+  if (!n || selected.size !== 1 || chosen.size || request || editing || z < 0.4)
+    return
   const el = els.get(n.id)
   if (!el) return
   for (const state of Object.keys(labels)) {
@@ -1028,6 +1118,17 @@ function near(el, cls) {
     [r.left - w - 10, r.top],
     [r.right - w, r.bottom + 10],
     [r.right - w, r.top - h - 10],
+    ...obstacles
+      .flatMap((b) => [
+        [r.left, b.top - h - 8],
+        [r.right - w, b.top - h - 8],
+        [r.left, b.bottom + 8],
+        [r.right - w, b.bottom + 8],
+      ])
+      .sort(
+        (a, b) =>
+          Math.abs(a[1] + h / 2 - r.top) - Math.abs(b[1] + h / 2 - r.top),
+      ),
   ].map(([x, y]) => [
     Math.max(8, Math.min(innerWidth - w - 8, x)),
     Math.max(8, Math.min(innerHeight - h - 8, y)),
@@ -1166,6 +1267,17 @@ function bindWiki(el, target) {
   }
   if (!mirror.contains(el)) el.onclick = () => el.navigate()
 }
+function tool(label, title, d, fn) {
+  const b = button(nav, label, fn, 'tool')
+  b.title = title
+  b.insertAdjacentHTML(
+    'afterbegin',
+    '<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="' +
+      d +
+      '"/></svg>',
+  )
+  return b
+}
 function toolbar() {
   nav.replaceChildren()
   nav.className = step ? 'preview' : ''
@@ -1194,6 +1306,27 @@ function toolbar() {
     )
     control.disabled = auditing
   }
+  const create = button(nav, '+', () => newNode(), 'create')
+  create.title = '新建节点 (N)'
+  create.setAttribute('aria-label', '新建节点')
+  const select = tool(
+    '框选',
+    '框选 (Shift+拖)',
+    'M6 2H2V6 M10 2H14V6 M2 10V14H6 M10 14H14V10',
+    () => {
+      raw.blur()
+      selecting = !selecting
+      toolbar()
+    },
+  )
+  select.setAttribute('aria-pressed', String(selecting))
+  main.classList.toggle('selecting', selecting)
+  tool(
+    '重排',
+    '自动重排',
+    'M1 5H6V11H1Z M10 1H15V6H10Z M10 10H15V15H10Z M6 8H8V3.5H10 M8 8V12.5H10',
+    tidy,
+  ).disabled = !g.nodes.length
   button(nav, '大纲', toggleOutline)
   button(nav, exported ? '已导出' : '导出', download)
   button(
@@ -1581,7 +1714,7 @@ function discard() {
 }
 function accept() {
   if (!preview) return
-  const incoming = preview.nodes.filter((n) => !n.skip)
+  let incoming = preview.nodes.filter((n) => !n.skip)
   const kept = new Set(g.nodes.concat(incoming).map((n) => n.id))
   const edges = preview.edges.filter(
     (e) => !e.skip && kept.has(e.from) && kept.has(e.to),
@@ -1600,6 +1733,8 @@ function accept() {
   }
   cancel()
   reset()
+  toolbar()
+  incoming = arrange(incoming, edges, anchorId)
   change(() => {
     g.nodes.push(...incoming)
     g.edges.push(...edges)
@@ -1715,7 +1850,7 @@ function place(el, n) {
   el.style.top = n.y + 'px'
 }
 function redraw() {
-  draw(lines, els, allEdges(), edge)
+  draw(lines, els, allEdges(), chosen)
   chooseState()
   nodes.querySelectorAll(':scope > .audit-pin').forEach((el) => el.remove())
   const edges = new Map(g.edges.map((e) => [e.id, e]))
@@ -1737,7 +1872,7 @@ function highlight() {
   els.forEach((el, k) => el.classList.toggle('selected', selected.has(k)))
   redraw()
 }
-function edit(n, fresh = false) {
+function edit(n, fresh = false, automatic = false, anchor) {
   const el = els.get(n.id),
     copy = el.querySelector('.copy')
   editing = n
@@ -1767,7 +1902,7 @@ function edit(n, fresh = false) {
       if (n.source && (n.ghost || n.tokens))
         n.tokens = annotate(text, n.ghost ? request.raw : g.raw, n.source)
       else delete n.tokens
-      if (fresh) g.nodes.push(...arrange([n], [], null, { x: n.x, y: n.y }))
+      if (fresh) g.nodes.push(automatic ? arrange([n], [], anchor)[0] : n)
       if (n.ghost) retoken(n)
       if (!n.ghost) save()
     }
@@ -1863,6 +1998,7 @@ function connect(e, n) {
       if (!to || to === n.id) return
       reset()
       edge = id()
+      chosen.add(edge)
       change(() =>
         g.edges.push({ id: edge, from: n.id, to, type: types[lastType] }),
       )
@@ -1876,17 +2012,20 @@ function showRelations(p) {
     .map((el) => el.getBoundingClientRect())
     .filter((r) => r.width && r.height)
   // A free rectangle can slide up or left until it hits an obstacle or boundary.
-  for (const size of [128, 104, 80]) {
+  const limit = Math.min(80, bounds.width - 16, bounds.height - 54)
+  for (const size of [128, 104, limit]) {
+    if (size <= 0) continue
+    const height = size + 38
     const minX = bounds.left + 8,
       minY = bounds.top + 8,
       maxX = bounds.right - size - 8,
-      maxY = bounds.bottom - size - 8
+      maxY = bounds.bottom - height - 8
     if (maxX < minX || maxY < minY) continue
     const xs = [minX, maxX, p.clientX - size / 2],
       ys = [minY, maxY, p.clientY - size / 2]
     for (const r of obstacles) {
       xs.push(r.right + 8, r.left - size - 8)
-      ys.push(r.bottom + 8, r.top - size - 8)
+      ys.push(r.bottom + 8, r.top - height - 8)
     }
     let closest = Infinity,
       position
@@ -1903,21 +2042,27 @@ function showRelations(p) {
         )
         if (
           distance >= closest ||
-          column.some((r) => y < r.bottom + 8 && y + size + 8 > r.top)
+          column.some((r) => y < r.bottom + 8 && y + height + 8 > r.top)
         )
           continue
         closest = distance
         position = [x, y]
       }
     }
+    if (!position && size === limit)
+      position = [
+        Math.max(minX, Math.min(maxX, p.clientX - size / 2)),
+        Math.max(minY, Math.min(maxY, p.clientY - height / 2)),
+      ]
     if (!position) continue
     menu.style.setProperty('--diameter', size + 'px')
+    const ring = add(menu, 'div', 'ring')
     typeLabels.forEach((label, i) => {
       const btn = button(
-        menu,
+        ring,
         '',
         () => setType(i),
-        i === lastType ? 'active' : '',
+        types[i] === getEdge()?.type ? 'active' : '',
       )
       btn.innerHTML = sample(i)
       const theta = (2 * Math.PI * i) / types.length
@@ -1925,6 +2070,38 @@ function showRelations(p) {
       btn.style.top = 50 - 32 * Math.cos(theta) + '%'
       btn.setAttribute('aria-label', label)
       btn.title = label
+    })
+    const row = add(menu, 'div', 'shapes')
+    shapes.forEach((shape, i) => {
+      const label = ['折线', '直线', '曲线'][i]
+      const b = button(row, '', () => {
+        hide()
+        const targets = g.edges.filter(
+          (e) => chosen.has(e.id) && (e.shape ?? 'elbow') !== shape,
+        )
+        if (targets.length)
+          change(() => {
+            for (const e of targets) {
+              if (shape === 'elbow') delete e.shape
+              else e.shape = shape
+            }
+          })
+      })
+      b.title = label
+      b.setAttribute('aria-label', label)
+      b.setAttribute(
+        'aria-pressed',
+        String((getEdge()?.shape ?? 'elbow') === shape),
+      )
+      const d = [
+        'M2 14V10Q2 8 4 8H14Q16 8 16 6V2',
+        'M2 14L16 2',
+        'M2 14C2 2 16 14 16 2',
+      ][i]
+      b.innerHTML =
+        '<svg width="18" height="16" viewBox="0 0 18 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="' +
+        d +
+        '"/></svg>'
     })
     popup(...position, 'radial')
     return
@@ -1968,7 +2145,7 @@ function setKind(i) {
     })
 }
 function remove() {
-  if (!selected.size && !edge && !asset) return
+  if (!selected.size && !chosen.size && !asset) return
   if (getEdge()?.ghost) {
     getEdge().skip = true
     redraw()
@@ -1977,7 +2154,7 @@ function remove() {
   change(() => {
     g.nodes = g.nodes.filter((n) => !selected.has(n.id))
     g.edges = g.edges.filter(
-      (e) => e.id !== edge && !selected.has(e.from) && !selected.has(e.to),
+      (e) => !chosen.has(e.id) && !selected.has(e.from) && !selected.has(e.to),
     )
     g.assets = g.assets.filter((a) => a.id !== asset && !selected.has(a.node))
     g.order = g.order.filter((k) => !selected.has(k))
@@ -2076,8 +2253,8 @@ main.onpointerdown = (e) => {
   }
   raw.blur()
   hide()
-  if (explicit || (blank && !e.shiftKey)) {
-    if (blank && !explicit && (selected.size || edge || asset)) {
+  if (explicit || (blank && !e.shiftKey && !selecting)) {
+    if (blank && !explicit && (selected.size || chosen.size || asset)) {
       reset()
       highlight()
     }
@@ -2088,106 +2265,129 @@ main.onpointerdown = (e) => {
   const dx = (p) => p.clientX - e.clientX,
     dy = (p) => p.clientY - e.clientY
   const a = e.target.closest('.asset')
-  if (a) return dragAsset(e, a)
+  if (a && !e.shiftKey) return dragAsset(e, a)
   const el = e.target.closest('.node'),
     line = e.target.closest('.edge')
-  if (line) {
+  const key = (el || line)?.dataset.id
+  if (line?.classList.contains('ghost')) {
     reset()
-    chooseState()
-    edge = line.dataset.id
+    chosen.add(key)
+    edge = key
     const o = getEdge()
-    if (o.ghost) {
-      o.skip = !o.skip
-      line.classList.toggle('skip', o.skip)
-    }
-    lines
-      .querySelectorAll('.chosen')
-      .forEach((el) => el.classList.remove('chosen'))
-    line.classList.add('chosen')
-    if (o.note || g.edges.some((e) => e.note)) redraw()
-    if (o.type === 'state') showRelations(e)
-    return
-  }
-  if (el) {
-    const n = getNode(el.dataset.id)
-    if (n.ghost) {
-      reset()
-      selected.add(n.id)
-      n.skip = !n.skip
-      el.classList.toggle('skip', n.skip)
-      toolbar()
-      paint()
-      return
-    }
-    if (e.target.closest('.port')) return connect(e, n)
-    edge = asset = null
-    if (e.shiftKey && selected.has(n.id)) {
-      selected.delete(n.id)
-      highlight()
-      return
-    }
-    if (!e.shiftKey && !selected.has(n.id)) selected.clear()
-    selected.add(n.id)
+    o.skip = !o.skip
     highlight()
-    const initial = [...selected].map((k) => ({ ...getNode(k) }))
-    let moved = false
-    track(
-      (p) => {
-        if (!moved && Math.hypot(dx(p), dy(p)) < 3) return
-        if (!moved) history()
-        moved = true
-        main.classList.add('drag')
-        for (const o of initial) {
-          const n = getNode(o.id),
-            elem = els.get(o.id)
-          n.x = snap(o.x + dx(p) / z)
-          n.y = snap(o.y + dy(p) / z)
-          place(elem, n)
-          elem.classList.add('moving')
-        }
-        redraw()
-      },
-      () => {
-        if (moved) {
-          main.classList.remove('drag')
-          render()
-          save()
-        }
-      },
-    )
     return
   }
-  reset()
-  highlight()
-  const [a0, b0] = local(e),
-    box = $('#box')
-  track(
-    (p) => {
-      const l = Math.min(a0, a0 + dx(p)),
-        t = Math.min(b0, local(p)[1]),
+  if (el?.classList.contains('ghost')) {
+    const n = getNode(key)
+    reset()
+    selected.add(key)
+    n.skip = !n.skip
+    el.classList.toggle('skip', n.skip)
+    toolbar()
+    paint()
+    return
+  }
+  if (blank || e.shiftKey) {
+    const [a, b] = local(e),
+      box = $('#box')
+    const boxes = new Map(
+      [...els].map(([id, el]) => [
+        id,
+        [
+          el.offsetLeft,
+          el.offsetTop,
+          el.offsetLeft + el.offsetWidth,
+          el.offsetTop + el.offsetHeight,
+        ],
+      ]),
+    )
+    const paths = new Map(
+      [...lines.querySelectorAll('.edge')].map((g) => [
+        g.dataset.id,
+        g.querySelector('.halo'),
+      ]),
+    )
+    function update(p) {
+      if (box.hidden && Math.hypot(dx(p), dy(p)) < 5) return
+      const l = Math.min(a, a + dx(p)),
+        t = Math.min(b, b + dy(p)),
         w = Math.abs(dx(p)),
         h = Math.abs(dy(p))
       box.hidden = false
       place(box, { x: l, y: t })
       box.style.width = w + 'px'
       box.style.height = h + 'px'
-      selected.clear()
-      for (const n of g.nodes) {
-        const el = els.get(n.id),
-          u = n.x * z + x,
-          v = n.y * z + y
-        if (
-          u < l + w &&
-          v < t + h &&
-          u + el.offsetWidth * z > l &&
-          v + el.offsetHeight * z > t
-        )
-          selected.add(n.id)
+      const rect = [(l - x) / z, (t - y) / z, (l + w - x) / z, (t + h - y) / z]
+      ;({ nodes: selected, links: chosen } = marquee(
+        boxes,
+        g.edges,
+        rect,
+        (id, r) => pathHits(paths.get(id), r),
+      ))
+      edge = asset = null
+      for (const [id, node] of els)
+        node.classList.toggle('selected', selected.has(id))
+      for (const [id, path] of paths)
+        path.parentNode.classList.toggle('chosen', chosen.has(id))
+      stateBar.hidden = true
+    }
+    track(update, (p) => {
+      update(p)
+      if (box.hidden) {
+        if (!key) reset()
+        else {
+          const group = line ? chosen : selected
+          if (group.has(key)) group.delete(key)
+          else group.add(key)
+          edge = line && group.has(key) ? key : null
+          asset = null
+        }
       }
+      box.hidden = true
       highlight()
-    },
-    () => (box.hidden = true),
-  )
+    })
+    return
+  }
+  if (el && e.target.closest('.port')) return connect(e, getNode(key))
+  const group = line ? chosen : selected
+  if (!group.has(key)) reset()
+  group.add(key)
+  edge = line ? key : null
+  asset = null
+  // Keep the original pointer target alive for native double-clicks.
+  if (line) {
+    for (const g of lines.querySelectorAll('.edge'))
+      g.classList.toggle('chosen', chosen.has(g.dataset.id))
+    for (const [id, node] of els)
+      node.classList.toggle('selected', selected.has(id))
+    chooseState()
+  } else highlight()
+  const initial = new Map([...selected].map((id) => [id, { ...getNode(id) }]))
+  let moved = false
+  function move(p, release = false) {
+    if (!initial.size || (!moved && Math.hypot(dx(p), dy(p)) < 5)) return
+    if (!moved) history()
+    moved = true
+    main.classList.add('drag')
+    translate(g.nodes, initial, dx(p) / z, dy(p) / z, release)
+    for (const id of initial.keys()) {
+      const elem = els.get(id)
+      place(elem, getNode(id))
+      elem.classList.add('moving')
+    }
+    redraw()
+  }
+  track(move, (p) => {
+    move(p, true)
+    if (moved) {
+      main.classList.remove('drag')
+      render()
+      save()
+    } else if (line && Math.hypot(dx(p), dy(p)) < 5) {
+      showRelations(p)
+    }
+  })
 }
 main.ondblclick = (e) => {
   if (composing || space || pan) return
@@ -2215,12 +2415,8 @@ main.ondblclick = (e) => {
     return
   }
   if (preview) return
-  const [u, v] = point(e),
-    n = { id: id(), text: '', kind: 'statement', x: snap(u), y: snap(v) }
-  reset()
-  g.nodes.push(n)
-  render()
-  edit(n, true)
+  const [x, y] = point(e)
+  newNode({ x, y })
 }
 main.oncontextmenu = (e) => {
   if (
@@ -2234,7 +2430,12 @@ main.oncontextmenu = (e) => {
 function contextMenu(target, px, py) {
   if (step) return
   const el = target.closest('.node,.edge,.asset')
-  if (!el || el.classList.contains('ghost')) return
+  if (!el) {
+    button(menu, '新建节点', () => newNode())
+    popup(px, py)
+    return
+  }
+  if (el.classList.contains('ghost')) return
   raw.blur()
   reset()
   const item = (label, fn) =>
@@ -2249,6 +2450,7 @@ function contextMenu(target, px, py) {
     item('原文', () => reveal(first()))
   } else if (el.classList.contains('edge')) {
     edge = el.dataset.id
+    chosen.add(edge)
     typeLabels.forEach((l, i) => item(l, () => setType(i)))
     if (types.includes(getEdge()?.type) && !symmetric(getEdge()?.type))
       item('翻转', flip)
@@ -2527,7 +2729,7 @@ document.onkeydown = (e) => {
     return
   const k = e.key.toLowerCase(),
     ctrl = e.ctrlKey || e.metaKey
-  if (k === 'escape' && !menu.hidden) {
+  if (k === 'escape' && !menu.hidden && !menu.classList.contains('radial')) {
     hide()
     return
   }
@@ -2598,8 +2800,20 @@ document.onkeydown = (e) => {
     if (k === 'j') reveal(first())
     return
   }
-  if (e.target === raw && !raw.readOnly) return
+  if (e.target.matches('textarea,input') || e.target.isContentEditable || !name)
+    return
   if (ctrl) {
+    if (
+      k === 'a' &&
+      !request &&
+      (e.target === document.body || main.contains(e.target))
+    ) {
+      e.preventDefault()
+      reset()
+      selected = new Set(g.nodes.map((n) => n.id))
+      chosen = new Set(g.edges.map((e) => e.id))
+      highlight()
+    }
     if (k === 'z') {
       e.preventDefault()
       e.shiftKey ? restore(redo, undo) : restore(undo, redo)
@@ -2608,10 +2822,15 @@ document.onkeydown = (e) => {
   }
 
   if (k === 'escape') {
+    selecting = false
     reset()
     render()
   }
-  if (k === 'delete') remove()
+  if (k === 'delete' || k === 'backspace') {
+    e.preventDefault()
+    remove()
+  }
+  if (k === 'n' && !selected.size && !e.repeat) return newNode()
   if ('snt'.includes(k)) setKind('snt'.indexOf(k))
   if (k === 'f') flip()
   if (k === 'd') sketch()
@@ -2710,7 +2929,7 @@ function editName(row, old) {
           : await io.createNote(value)
         search.value = ''
         if (old && old !== name) await refreshLibrary()
-        else await openNote(result.name)
+        else await openNote(result.name, true)
       }).finally(() => {
         input.disabled = false
         input.focus()
@@ -2826,7 +3045,9 @@ async function initLibrary() {
   const footer = $('#library-footer')
   templates.forEach(([title], index) =>
     button(footer, title, () =>
-      operate(async () => openNote((await io.createFromTemplate(index)).name)),
+      operate(async () =>
+        openNote((await io.createFromTemplate(index)).name, true),
+      ),
     ),
   )
   if (io.pickVault) {

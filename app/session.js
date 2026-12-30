@@ -1,3 +1,4 @@
+import { shapes } from './model.js'
 import { parse, stringify } from './yaml.js'
 import { transport as io, request, getNote, saveNote } from './transport.js'
 
@@ -44,7 +45,10 @@ export function startSession(doc) {
       if (
         value?.format !== 'friction-graph-2' ||
         !Array.isArray(value.nodes) ||
-        !Array.isArray(value.edges)
+        !Array.isArray(value.edges) ||
+        value.edges.some(
+          (e) => e.shape !== undefined && !shapes.includes(e.shape),
+        )
       )
         throw Error('Invalid graph')
       return { assets: [], order: [], ...value }
@@ -56,9 +60,14 @@ export function startSession(doc) {
     merge,
   })
 }
-function graph({ raw, view, audit, nodes, assets, ...rest }) {
+function graph({ raw, view, audit, ...rest }) {
   const strip = ({ x, y, ...data }) => data
-  return { ...rest, nodes: nodes.map(strip), assets: assets.map(strip) }
+  // Keep key order stable so moving nodes never dirties the graph editor.
+  return {
+    ...rest,
+    nodes: rest.nodes.map(strip),
+    assets: rest.assets.map(strip),
+  }
 }
 export function combine(scene, g) {
   const map = new Map([...g.nodes, ...g.assets].map((o) => [o.id, o]))

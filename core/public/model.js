@@ -1,4 +1,5 @@
 import { transport } from './transport.js'
+export const shapes = ['elbow', 'straight', 'curve']
 export const types = [
   'causal',
   'sequence',
@@ -252,4 +253,11 @@ export function autosave(target, snapshot, finalize, onStatus) {
       return timer ? save() : saving
     },
   }
+}
+
+// Only auto-arrange changes the camera as part of a graph edit.
+export function swapSnapshot(from, to, graph, camera) {
+  const previous = from.pop()
+  to.push({ graph, camera: previous.camera && camera })
+  return previous
 }

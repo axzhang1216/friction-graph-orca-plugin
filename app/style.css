@@ -91,7 +91,9 @@ main {
   margin: var(--tray-gap);
   border-radius: var(--r-float);
   background: var(--canvas);
-  box-shadow: 0 0 0 1px var(--hairline), var(--shadow-satellite);
+  box-shadow:
+    0 0 0 1px var(--hairline),
+    var(--shadow-satellite);
 }
 body:not(.no-note) #divider + main {
   margin-left: 0;
@@ -363,7 +365,8 @@ hr {
 #extract,
 nav,
 section,
-.radial button {
+.ring button,
+.shapes {
   background: var(--surface-glass);
   border: 1px solid var(--hairline);
   border-radius: var(--r-float);
@@ -832,18 +835,18 @@ section.radial {
   box-shadow: none;
   padding: 0;
   width: var(--diameter);
-  height: var(--diameter);
+  height: calc(var(--diameter) + 38px);
   overflow: visible;
   background: transparent;
   border: 0;
   pointer-events: none;
 }
-.radial button svg {
+.ring button svg {
   max-width: 90%;
   height: auto;
   aspect-ratio: 32/12;
 }
-.radial button {
+.ring button {
   position: absolute;
   width: 32%;
   height: 32%;
@@ -1047,6 +1050,7 @@ nav.preview {
   }
 }
 main {
+  isolation: isolate;
   container-type: inline-size;
 }
 
@@ -1612,4 +1616,87 @@ textarea,
 }
 strong.slant {
   font-style: italic;
+}
+
+nav {
+  width: max-content;
+  max-width: calc(100% - 8px);
+  overflow: auto;
+  scrollbar-width: none;
+}
+nav .create {
+  font-size: 18px;
+  padding-block: 5px;
+}
+.tool {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.tool[aria-pressed='true'],
+.shapes button[aria-pressed='true'] {
+  color: var(--focus);
+  background: var(--focus-wash);
+}
+main.selecting {
+  cursor: crosshair;
+}
+#box {
+  backdrop-filter: blur(0.75px);
+  border-radius: 4px;
+}
+.edge.chosen .halo {
+  stroke: var(--focus);
+  opacity: 0.35;
+}
+.ring {
+  position: relative;
+  height: var(--diameter);
+}
+.shapes {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  padding: 2px;
+  height: 34px;
+  margin-top: 4px;
+  border-radius: var(--r-pill);
+}
+.shapes button {
+  padding: 0;
+  height: 100%;
+  display: grid;
+  place-items: center;
+  border-radius: var(--r-pill);
+}
+.shapes button:active,
+.tool:active {
+  transform: scale(0.97);
+}
+@media (prefers-reduced-motion: reduce) {
+  main.following #world {
+    transition: none;
+  }
+}
+
+@container (max-width: 480px) {
+  main nav:not(.preview) button {
+    padding-inline: 5px;
+  }
+  nav .tool {
+    gap: 2px;
+  }
+}
+@container (max-width: 360px) {
+  main nav:not(.preview) button {
+    padding-inline: 3px;
+  }
+}
+
+.edge:not(.chosen) .note {
+  display: none;
+}
+.edge .badge,
+.edge .note {
+  pointer-events: none;
 }

@@ -138,7 +138,7 @@ export default function activate(orca) {
   handle('createFromTemplate', ({ index }, { file }) => {
     if (!Number.isInteger(index) || !templates[index]) throw Error('Template')
     const name = templates[index][0] + '-' + randomUUID()
-    writeNote(file(name), scaffold(index))
+    writeNote(file(name), { ...scaffold(index), view: { newTemplate: true } })
     return { name }
   })
   handle('auditNote', ({ name }, { file }) =>

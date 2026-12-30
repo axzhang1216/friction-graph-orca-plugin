@@ -2,7 +2,7 @@ import path from 'node:path'
 import { states } from './public/logic.js'
 import fs from 'node:fs'
 import { parse, stringify } from './yaml.js'
-import { blank, kinds, types } from './public/model.js'
+import { blank, kinds, types, shapes } from './public/model.js'
 export const filePattern = /^[\w-]+\.(png|jpg|webp|gif|svg)$/
 export function validate(g) {
   const ids = new Set()
@@ -33,6 +33,7 @@ export function validate(g) {
       !has(e.from) ||
       !has(e.to) ||
       e.from === e.to ||
+      (e.shape !== undefined && !shapes.includes(e.shape)) ||
       (!types.includes(e.type) && e.type !== 'state')
     )
       throw Error('edge')
@@ -84,13 +85,9 @@ export function layers(g) {
     format: 'friction-graph-2',
     ...metadata,
     nodes: nodes.map(strip),
-    edges: edges.map(({ id, from, to, type, note }) => ({
-      id,
-      from,
-      to,
-      type,
-      note,
-    })),
+    edges: edges.map(({ shape, ...edge }) =>
+      shape && shape !== 'elbow' ? { ...edge, shape } : edge,
+    ),
     assets: assets.map(strip),
     order,
   }
@@ -180,7 +177,21 @@ export function writeNote(base, g) {
   const next = g === null ? [null, null, null] : layers(g)
   const files = parts(base)
   const previous = files.map(read)
+  // Keep hand-formatted YAML and line endings intact on layout-only saves.
+  if (
+    g &&
+    previous[0] &&
+    previous[0] !== next[0] &&
+    previous[1] &&
+    previous[2] !== null &&
+    layers(readNote(base))[0] === next[0]
+  )
+    next[0] = previous[0]
+  if (g && previous[2]?.replaceAll('\r\n', '\n') === next[2])
+    next[2] = previous[2]
   if (previous.every((v, i) => v === next[i])) return
+  if (g && previous[0] === next[0] && previous[2] === next[2])
+    return replace(files[1], next[1])
   if (
     g !== null &&
     previous[0] === null &&

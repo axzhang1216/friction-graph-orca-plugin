@@ -1,7 +1,7 @@
 import { assetHandlers } from './core/assets.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import {
   names,
   listNotes,
@@ -17,7 +17,6 @@ import {
 } from './core/vault.mjs'
 import { split, segment, polish, link, withModels } from './core/split.mjs'
 import { auditGraph, dismiss, readAudit, meta } from './core/review.mjs'
-import { scaffold, templates } from './core/public/logic.js'
 
 const exists = (file) => fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()
 const directory = (file) =>
@@ -135,12 +134,6 @@ export default function activate(orca) {
     return {}
   })
   handle('deleteNote', ({ name }, { root }) => deleteNote(root, name))
-  handle('createFromTemplate', ({ index }, { file }) => {
-    if (!Number.isInteger(index) || !templates[index]) throw Error('Template')
-    const name = templates[index][0] + '-' + randomUUID()
-    writeNote(file(name), { ...scaffold(index), view: { newTemplate: true } })
-    return { name }
-  })
   handle('auditNote', ({ name }, { file }) =>
     models(orca, () => auditGraph(file(name))),
   )

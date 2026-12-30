@@ -10,7 +10,7 @@ export const request = async (op, payload = {}) => {
   if (
     frame &&
     transport.vault &&
-    !['getNote', 'listNotes', 'editorLoad', 'createFromTemplate'].includes(op)
+    !['getNote', 'listNotes', 'editorLoad'].includes(op)
   )
     payload = { ...payload, vault: transport.vault }
   if (frame)
@@ -58,10 +58,6 @@ export const deleteNote = (name) =>
   embedded ? request('deleteNote', { name }) : http(route(name), 'DELETE')
 export const getNoteMeta = (name) =>
   embedded ? request('getNoteMeta', { name }) : http(route(name) + '/meta')
-export const createFromTemplate = (index) =>
-  embedded
-    ? request('createFromTemplate', { index })
-    : http('/templates/' + index, 'POST')
 export const splitLegacy = (data) =>
   embedded ? request('splitLegacy', data) : http('/split', 'POST', data)
 export async function splitSegment(data) {
@@ -169,7 +165,6 @@ export const transport = {
   renameNote,
   deleteNote,
   getNoteMeta,
-  createFromTemplate,
   splitSegment,
   splitPolish,
   splitLink,

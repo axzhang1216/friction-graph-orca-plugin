@@ -1,3 +1,4 @@
+import { emptyQoc, validateQoc, pair, nextCode } from './qoc.js'
 import { shapes } from './model.js'
 import { parse, stringify } from './yaml.js'
 import { transport as io, request, getNote, saveNote } from './transport.js'
@@ -32,6 +33,29 @@ export function merge(base, outside, mine) {
   const result = mergeFields(base, outside, mine)
   for (const key of ['nodes', 'edges', 'assets'])
     result[key] = mergeRows(base[key], outside[key], mine[key])
+  if (result.qoc) {
+    const d = emptyQoc()
+    for (const k of Object.keys(d))
+      d[k] = mergeRows(base.qoc?.[k], outside.qoc?.[k], mine.qoc?.[k])
+    const questions = new Set(d.questions.map((q) => q.id))
+    for (const q of d.questions)
+      if (!questions.has(q.parentId)) delete q.parentId
+    d.options = d.options.filter((o) => questions.has(o.questionId))
+    const codes = new Set()
+    for (const c of d.criteria) {
+      if (codes.has(c.code)) c.code = nextCode(d)
+      codes.add(c.code)
+    }
+    const cells = new Map()
+    for (const a of d.assessments)
+      if (
+        d.options.some((o) => o.id === a.optionId) &&
+        d.criteria.some((c) => c.id === a.criterionId)
+      )
+        cells.set(pair(a.optionId, a.criterionId), a)
+    d.assessments = [...cells.values()]
+    result.qoc = d
+  }
   const ids = new Set(result.nodes.map((n) => n.id))
   result.edges = result.edges.filter((e) => ids.has(e.from) && ids.has(e.to))
   result.assets = result.assets.filter((a) => !a.node || ids.has(a.node))
@@ -51,6 +75,7 @@ export function startSession(doc) {
         )
       )
         throw Error('Invalid graph')
+      validateQoc(value)
       return { assets: [], order: [], ...value }
     },
     encode: (value) => ({

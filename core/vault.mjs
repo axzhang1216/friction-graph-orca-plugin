@@ -1,3 +1,4 @@
+import {validateQoc} from './public/qoc.js'
 import path from 'node:path'
 import { states } from './public/logic.js'
 import fs from 'node:fs'
@@ -5,6 +6,7 @@ import { parse, stringify } from './yaml.js'
 import { blank, kinds, types, shapes } from './public/model.js'
 export const filePattern = /^[\w-]+\.(png|jpg|webp|gif|svg)$/
 export function validate(g) {
+  validateQoc(g)
   const ids = new Set()
   for (const o of [...g.nodes, ...g.edges, ...g.assets]) {
     if (typeof o.id !== 'string' || !/^[\w-]+$/.test(o.id) || ids.has(o.id))

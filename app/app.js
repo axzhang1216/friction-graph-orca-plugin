@@ -1,9 +1,24 @@
 import './session.js'
+import {
+  emptyQoc,
+  cards,
+  states,
+  weights,
+  signs,
+  analyze,
+  assess,
+  pair,
+  nextCode,
+  layoutQoc,
+  summary,
+} from './qoc.js'
 import { transport as io } from './transport.js'
-import { propagate, conflicts, ownState, supports, templates } from './logic.js'
+import { propagate, conflicts, ownState, supports } from './logic.js'
 import { incrementalLayout, autoArrange, translate } from './layout.js'
 import {
   autosave,
+  nextName,
+  graphMode,
   swapSnapshot,
   shapes,
   types,
@@ -17,7 +32,7 @@ import {
   outline,
   markdown,
 } from './model.js'
-import { draw, sample, marquee, pathHits } from './lines.js'
+import { rounded, draw, sample, marquee, pathHits } from './lines.js'
 const $ = (s) => document.querySelector(s)
 const raw = $('#raw'),
   mirror = $('#mirror'),
@@ -108,7 +123,8 @@ let z = 1,
   editing
 const els = new Map(),
   snap = (n) => Math.round(n / 8) * 8
-const allNodes = () => g.nodes.concat(preview?.nodes || [])
+const allNodes = () =>
+  isQoc() ? cards(g.qoc ?? emptyQoc()) : g.nodes.concat(preview?.nodes || [])
 const allEdges = () => g.edges.concat(preview?.edges || [])
 const getNode = (k) => allNodes().find((n) => n.id === k)
 const getEdge = () => allEdges().find((e) => e.id === edge)
@@ -123,12 +139,14 @@ const storage = autosave(
       ...g,
       view: initialView
         ? {
+            ...qView(),
             arrangeDirection: direction(),
             zoom: initialView.z,
             pan: { x: initialView.x, y: initialView.y },
             drawerCollapsed: initialView.closed,
           }
         : {
+            ...qView(),
             arrangeDirection: direction(),
             zoom: z,
             pan: { x, y },
@@ -188,7 +206,7 @@ function cancel() {
   preview = request = null
   raw.readOnly = false
 }
-async function openNote(key, template = false) {
+async function openNote(key) {
   if (composing || uploads || retryUploads.length) return
   if (io.editor && name && key !== name) {
     if (!(await flushNote())) return
@@ -208,6 +226,9 @@ async function openNote(key, template = false) {
   reset()
   audit = data.audit
   delete data.audit
+  filter = '全部'
+  baseline = null
+  showGaps = false
   g = data
   if (g.view) delete g.view.routes
   name = key
@@ -226,18 +247,9 @@ async function openNote(key, template = false) {
   if (io.embedded) panel.hidden = true
   if (!io.embedded) location.hash = encodeURIComponent(name)
   document.body.classList.remove('no-note')
-  if (hostTitle)
-    hostTitle.textContent = g.raw.match(/^# +([^\n]+)/m)?.[1] || name
   updateLibraryTitle()
   if (!library.hidden) await refreshLibrary()
   render()
-  if (template || g.view?.newTemplate) {
-    const incoming = g.nodes
-    g.nodes = []
-    g.nodes = arrange(incoming)
-    render()
-    save()
-  }
   if (!composing && !drawer.hidden && !io.embedded) raw.focus()
 }
 function hide() {
@@ -276,16 +288,6 @@ async function picker() {
           (n.preview || n.title).replace(/^#{1,6}[ \t]+/, ''),
         () => openNote(n.name),
       )
-    if (!io.editor) button(items, '+', () => openNote(id()))
-    const group = add(items, 'div', 'templates')
-    templates.forEach(([title], index) => {
-      if (!title.includes(input.value)) return
-      button(group, title, async () => {
-        hide()
-        const result = await io.createFromTemplate(index)
-        await openNote(result.name, true)
-      })
-    })
   }
   input.oninput = () => {
     if (!composing) filter()
@@ -438,7 +440,7 @@ function paint(mark) {
       ? measure(activeRows(), g.raw, request.start, request.end).discarded
       : []
   const spans = [
-    ...g.nodes
+    ...allNodes()
       .filter((n) => n.source)
       .map((n) => ({
         ...n.source,
@@ -614,7 +616,8 @@ function selectionChanged() {
       Math.min(innerHeight - extract.offsetHeight - 4, rect.top - 36),
     )
     extract.style.top = top + 'px'
-    extract.dataset.tip = top < 44 ? 'below' : 'above'
+    extract.dataset.tip =
+      top < drawer.getBoundingClientRect().top + 44 ? 'below' : 'above'
     const box = extract.getBoundingClientRect()
     extract.style.setProperty('--tip-center', box.left + box.width / 2 + 'px')
   }, 100)
@@ -624,13 +627,20 @@ function dismissSelection() {
   extract.hidden = true
 }
 extract.onmousedown = (e) => e.preventDefault()
-extract.onclick = makeNode
+function setupExtract() {
+  extract.replaceChildren()
+  extract.classList.toggle('q-extract', isQoc())
+  if (isQoc())
+    for (const k of Object.keys(groups))
+      button(extract, '成 ' + k, () => extractCard(k))
+  else button(extract, '成节点', makeNode)
+}
 document.addEventListener('selectionchange', selectionChanged)
 raw.addEventListener('select', selectionChanged)
 raw.addEventListener('click', selectionChanged)
 mirror.addEventListener('scroll', dismissSelection)
 function focusAt(offset) {
-  const n = g.nodes
+  const n = allNodes()
     .filter(
       (n) => n.source && offset >= n.source.start && offset < n.source.end,
     )
@@ -646,7 +656,7 @@ function setFocus(n, repaint = false) {
   if (!repaint && focal === n?.id) return
   focal = n?.id
   const related = new Set()
-  for (const e of g.edges) {
+  for (const e of isQoc() ? [] : g.edges) {
     if (n && (e.from === focal || e.to === focal))
       related.add(e.from === focal ? e.to : e.from)
   }
@@ -656,7 +666,7 @@ function setFocus(n, repaint = false) {
     el.classList.toggle('dim', !!n && k !== focal && !related.has(k))
   })
   const direct = new Set(
-    n
+    n && !isQoc()
       ? g.edges
           .filter((e) => e.from === focal || e.to === focal)
           .map((e) => e.id)
@@ -674,7 +684,11 @@ function setFocus(n, repaint = false) {
         +el.dataset.end <= n.source.end,
     )
   }
-  if (n && !repaint) follow([n], true)
+  if (n && !repaint) {
+    if (isMatrix())
+      els.get(n.id)?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    else follow([isQoc() ? positions[n.id] : n], true)
+  }
 }
 function follow(items, focus = false) {
   if (!items.length) return
@@ -793,7 +807,7 @@ async function tidy(dir = direction()) {
     const { width, bar } = viewport()
     history({ x, y, z })
     // The autosave view whitelist keeps transient routes inside undo history.
-    g.view = { arrangeDirection: dir, routes: layout.routes }
+    g.view = { ...qView(), arrangeDirection: dir, routes: layout.routes }
     layout.nodes.forEach(({ x, y }, i) => Object.assign(g.nodes[i], { x, y }))
     z = Math.max(
       0.45,
@@ -941,7 +955,7 @@ raw.oninput = () => {
   cancel()
   const old = g.raw
   g.raw = raw.value
-  for (const n of g.nodes)
+  for (const n of [...g.nodes, ...(g.qoc ? cards(g.qoc) : [])])
     if (n.source) {
       const quote = old.slice(n.source.start, n.source.end)
       const at =
@@ -1043,6 +1057,7 @@ let audit = null,
 function chooseState() {
   stateBar.replaceChildren()
   stateBar.hidden = true
+  if (isQoc()) return
   const n = first()
   if (!n || selected.size !== 1 || chosen.size || request || editing || z < 0.4)
     return
@@ -1304,6 +1319,7 @@ function toolbar() {
       for (const args of retryUploads.splice(0)) attach(...args)
       toolbar()
     })
+  if (isQoc() && analysis) return qToolbar()
   if (step) return steps()
   if (failed) {
     add(nav, 'span', '', '拆图失败')
@@ -1763,6 +1779,7 @@ function accept() {
 function rememberView() {
   if (name && !request)
     io.view({
+      ...qView(),
       arrangeDirection: direction(),
       zoom: z,
       pan: { x, y },
@@ -1777,7 +1794,7 @@ function transform() {
   )
   $('#grid').style.opacity = z < 0.45 ? '0' : '1'
   world.style.transform = 'translate(' + x + 'px,' + y + 'px) scale(' + z + ')'
-  world.className = z < 0.4 ? 'tiny' : z < 0.7 ? 'compact' : ''
+  world.className = isQoc() ? '' : z < 0.4 ? 'tiny' : z < 0.7 ? 'compact' : ''
 }
 function render() {
   if (composing || editing) {
@@ -1785,11 +1802,18 @@ function render() {
     return
   }
   pendingRender = false
-  effective = propagate(g)
-  conflictFlags = conflicts(g, effective)
   transform()
   nodes.replaceChildren()
   els.clear()
+  matrix.hidden = !isMatrix()
+  world.hidden = isMatrix()
+  matrix.replaceChildren()
+  setupExtract()
+  for (const b of modes.children)
+    b.setAttribute('aria-pressed', String(b.dataset.mode === graphMode(g)))
+  if (isQoc()) return renderQoc()
+  effective = propagate(g)
+  conflictFlags = conflicts(g, effective)
   for (const n of allNodes()) {
     const el = add(
       nodes,
@@ -1874,6 +1898,10 @@ function place(el, n) {
   el.style.top = n.y + 'px'
 }
 function redraw() {
+  if (isQoc()) {
+    if (!isMatrix()) drawQoc()
+    return
+  }
   draw(lines, els, allEdges(), chosen, g.view?.routes)
   chooseState()
   nodes.querySelectorAll(':scope > .audit-pin').forEach((el) => el.remove())
@@ -1973,6 +2001,7 @@ const point = (e) => {
   return [(a - x) / z, (b - y) / z]
 }
 main.onwheel = (e) => {
+  if (isMatrix() || e.target.closest('nav')) return
   if (pan) {
     e.preventDefault()
     return
@@ -2257,6 +2286,7 @@ document.addEventListener(
   true,
 )
 main.onpointerdown = (e) => {
+  if (isMatrix()) return
   if (
     composing ||
     pan ||
@@ -2345,7 +2375,7 @@ main.onpointerdown = (e) => {
       const rect = [(l - x) / z, (t - y) / z, (l + w - x) / z, (t + h - y) / z]
       ;({ nodes: selected, links: chosen } = marquee(
         boxes,
-        g.edges,
+        isQoc() ? [] : g.edges,
         rect,
         (id, r) => pathHits(paths.get(id), r),
       ))
@@ -2373,7 +2403,8 @@ main.onpointerdown = (e) => {
     })
     return
   }
-  if (el && e.target.closest('.port')) return connect(e, getNode(key))
+  if (el && e.target.closest('.port'))
+    return isQoc() ? linkCriterion(e, key) : connect(e, getNode(key))
   const group = line ? chosen : selected
   if (!group.has(key)) reset()
   group.add(key)
@@ -2387,7 +2418,10 @@ main.onpointerdown = (e) => {
       node.classList.toggle('selected', selected.has(id))
     chooseState()
   } else highlight()
-  const initial = new Map([...selected].map((id) => [id, { ...getNode(id) }]))
+  const movable = isQoc() ? Object.values(positions) : g.nodes
+  const initial = new Map(
+    movable.filter((n) => selected.has(n.id)).map((n) => [n.id, { ...n }]),
+  )
   let moved = false
   function move(p, release = false) {
     if (!initial.size || (!moved && Math.hypot(dx(p), dy(p)) < 5)) return
@@ -2399,10 +2433,16 @@ main.onpointerdown = (e) => {
     }
     moved = true
     main.classList.add('drag')
-    translate(g.nodes, initial, dx(p) / z, dy(p) / z, release)
+    translate(movable, initial, dx(p) / z, dy(p) / z, release)
     for (const id of initial.keys()) {
       const elem = els.get(id)
-      place(elem, getNode(id))
+      const pos = isQoc() ? positions[id] : getNode(id)
+      place(elem, pos)
+      if (isQoc() && release) {
+        g.view ??= {}
+        g.view.qocNodes ??= {}
+        g.view.qocNodes[id] = { x: pos.x, y: pos.y }
+      }
       elem.classList.add('moving')
     }
     redraw()
@@ -2419,7 +2459,7 @@ main.onpointerdown = (e) => {
   })
 }
 main.ondblclick = (e) => {
-  if (composing || space || pan) return
+  if (isQoc() || composing || space || pan) return
   if (request && !e.target.closest('.node.ghost')) return
   if (e.target.closest('nav,.asset,textarea,button,.wiki') || editing) return
   const node = e.target.closest('.node')
@@ -2457,6 +2497,7 @@ main.oncontextmenu = (e) => {
   contextMenu(e.target, e.clientX, e.clientY)
 }
 function contextMenu(target, px, py) {
+  if (isQoc()) return
   if (step) return
   const el = target.closest('.node,.edge,.asset')
   if (!el) {
@@ -2583,6 +2624,7 @@ main.ondragover = (e) => {
 main.ondragleave = () => els.forEach((el) => el.classList.remove('target'))
 main.ondrop = async (e) => {
   e.preventDefault()
+  if (isQoc()) return
   const node = target(e),
     coords = point(e)
   els.forEach((el) => el.classList.remove('target'))
@@ -2600,7 +2642,7 @@ main.ondrop = async (e) => {
   }
 }
 document.onpaste = (e) => {
-  if (step) return
+  if (isQoc() || step) return
   if (e.target.matches('textarea,input') && !e.clipboardData.files.length)
     return
   e.preventDefault()
@@ -2658,7 +2700,7 @@ function renderOutline() {
   panel.replaceChildren()
   if (panel.hidden) return
   const list = ordered()
-  if (!list.length) return
+  if (!isQoc() && !list.length) return
   const tools = add(panel, 'header')
   const toggle = button(
     tools,
@@ -2682,6 +2724,11 @@ function renderOutline() {
       selection.selectAllChildren(panel.querySelector('pre'))
     }
   })
+  if (isQoc()) {
+    toggle.remove()
+    add(panel, 'pre', '', markdown(g, list))
+    return
+  }
   if (sourceMode) {
     add(panel, 'pre', '', markdown(g, list))
     return
@@ -2731,7 +2778,10 @@ async function download() {
 document.addEventListener(
   'pointerdown',
   (e) => {
-    if (!drawer.contains(e.target) && e.target !== extract) dismissSelection()
+    if (!e.target.closest('.note-name'))
+      document.querySelector('.note-name:focus')?.blur()
+    if (!drawer.contains(e.target) && !extract.contains(e.target))
+      dismissSelection()
     if (!menu.contains(e.target)) hide()
   },
   true,
@@ -2762,7 +2812,7 @@ document.onkeydown = (e) => {
     hide()
     return
   }
-  if (menu.contains(e.target)) return
+  if (menu.contains(e.target) || e.target.matches('.note-name')) return
   if (e.code === 'Space') {
     if (
       e.target.matches('input,textarea') ||
@@ -2775,7 +2825,7 @@ document.onkeydown = (e) => {
     setSpace(true)
     return
   }
-  if (ctrl && e.shiftKey && k === 'a' && !request) {
+  if (!isQoc() && ctrl && e.shiftKey && k === 'a' && !request) {
     e.preventDefault()
     runAudit()
     return
@@ -2793,7 +2843,8 @@ document.onkeydown = (e) => {
     (e.code === 'Backslash' || k === '|' || k === '\\')
   ) {
     e.preventDefault()
-    makeNode()
+    if (isQoc()) extractCard('Q')
+    else makeNode()
     return
   }
   if (k === 'escape' && !extract.hidden) {
@@ -2822,7 +2873,7 @@ document.onkeydown = (e) => {
   }
   if (ctrl && ['enter', 'o', 'p', '\\', 'j'].includes(k)) {
     e.preventDefault()
-    if (k === 'enter' && !preview) split()
+    if (!isQoc() && k === 'enter' && !preview) split()
     if (k === 'o') toggleOutline()
     if (k === 'p') picker()
     if (k === '\\') toggleDrawer()
@@ -2839,8 +2890,8 @@ document.onkeydown = (e) => {
     ) {
       e.preventDefault()
       reset()
-      selected = new Set(g.nodes.map((n) => n.id))
-      chosen = new Set(g.edges.map((e) => e.id))
+      selected = new Set(allNodes().map((n) => n.id))
+      chosen = new Set((isQoc() ? [] : g.edges).map((e) => e.id))
       highlight()
     }
     if (k === 'z') {
@@ -2857,13 +2908,593 @@ document.onkeydown = (e) => {
   }
   if (k === 'delete' || k === 'backspace') {
     e.preventDefault()
-    remove()
+    if (isQoc()) removeCards()
+    else remove()
   }
+  if (isQoc()) return
   if (k === 'n' && !selected.size && !e.repeat) return newNode()
   if ('snt'.includes(k)) setKind('snt'.indexOf(k))
   if (k === 'f') flip()
   if (k === 'd') sketch()
   if (/^[1-5]$/.test(k)) setType(+k - 1)
+}
+
+function qView() {
+  const { qocView, qocNodes, otherCamera } = g.view ?? {}
+  return { qocView, qocNodes, otherCamera }
+}
+const isQoc = () => graphMode(g) === 'qoc'
+const isMatrix = () => isQoc() && g.view?.qocView === 'matrix'
+const matrix = add(main, 'div', 'matrix')
+matrix.hidden = true
+let modes,
+  analysis,
+  positions = {},
+  showGaps = false,
+  filter = '全部',
+  baseline,
+  hoverOption
+const groups = { Q: 'questions', O: 'options', C: 'criteria' }
+const labelsQoc = { Q: '问题', O: '方案', C: '标准' }
+const ratings = {
+  pass: '+ 满足',
+  warn: '~ 部分',
+  fail: '- 不满足',
+  '': '? 待测',
+}
+function setupModes(bar) {
+  modes = add(bar, 'div', 'segments modes')
+  hostTitle.after(modes)
+  for (const [mode, label] of [
+    ['causal', '因果图'],
+    ['qoc', 'QOC'],
+  ]) {
+    const b = button(modes, label, () => {
+      if (!name || composing || request || arranging || graphMode(g) === mode)
+        return
+      document.activeElement.blur()
+      history({ x, y, z })
+      reset()
+      clearFocus()
+      scope = null
+      selecting = false
+      g.view ??= {}
+      const camera = g.view.otherCamera
+      g.view.otherCamera = { x, y, z }
+      g.mode = mode
+      if (isQoc()) g.qoc ??= emptyQoc()
+      ;({ x, y, z } = camera ?? {
+        x: 32,
+        y: 48,
+        z: Math.min(1, Math.max(0.4, (main.clientWidth - 64) / 888)),
+      })
+      render()
+      save()
+    })
+    b.dataset.mode = mode
+  }
+}
+function qToolbar() {
+  const views = add(nav, 'div', 'segments')
+  for (const [view, label] of [
+    ['graph', '三列图'],
+    ['matrix', '矩阵'],
+  ]) {
+    const b = button(views, label, () => {
+      if (composing) return
+      document.activeElement.blur()
+      reset()
+      ;(g.view ??= {}).qocView = view
+      render()
+      save()
+    })
+    b.setAttribute(
+      'aria-pressed',
+      String(view === (g.view?.qocView ?? 'graph')),
+    )
+  }
+  for (const k of Object.keys(groups)) {
+    const b = button(nav, '+ ' + (isMatrix() ? labelsQoc[k] : k), () =>
+      createCard(k),
+    )
+    b.title = '新建' + labelsQoc[k]
+  }
+  if (!isMatrix()) {
+    const gaps = button(nav, '? 待测 ' + analysis.total, () => {
+      showGaps = !showGaps
+      redraw()
+      toolbar()
+    })
+    gaps.setAttribute('aria-pressed', String(showGaps))
+    button(nav, '框选', () => {
+      selecting = !selecting
+      toolbar()
+    }).setAttribute('aria-pressed', String(selecting))
+    button(nav, '重排', () => {
+      history({ x, y, z })
+      delete (g.view ??= {}).qocNodes
+      reset()
+      render()
+      fitCards()
+      save()
+    })
+    button(
+      nav,
+      Math.round(z * 100) + '%',
+      () => {
+        fitCards()
+        storage.defer()
+      },
+      'num',
+    )
+  }
+  main.classList.toggle('selecting', selecting && !isMatrix())
+  button(nav, '大纲', toggleOutline)
+  button(nav, exported ? '已导出' : '导出', download)
+}
+function fitCards() {
+  const list = Object.values(positions)
+  if (!list.length) return
+  const left = Math.min(...list.map((p) => p.x)),
+    top = Math.min(...list.map((p) => p.y))
+  const w = Math.max(...list.map((p) => p.x + els.get(p.id).offsetWidth)) - left
+  const h = Math.max(...list.map((p) => p.y + els.get(p.id).offsetHeight)) - top
+  z = Math.max(
+    0.2,
+    Math.min(1, (main.clientWidth - 48) / w, (main.clientHeight - 116) / h),
+  )
+  x = (main.clientWidth - w * z) / 2 - left * z
+  y = (main.clientHeight - 64 - h * z) / 2 - top * z
+  transform()
+  toolbar()
+}
+function createCard(k, questionId, source) {
+  if (composing) return
+  document.activeElement.blur()
+  const d = g.qoc
+  const item = { id: id(), text: '' }
+  if (source)
+    Object.assign(item, { source, text: g.raw.slice(source.start, source.end) })
+  if (k === 'Q') item.scenarios = []
+  if (k === 'C') Object.assign(item, { code: nextCode(d), weight: 'must' })
+  if (k === 'O') {
+    const q = d.questions.find((q) => selected.has(q.id))
+    const o = d.options.find((o) => selected.has(o.id))
+    questionId ??= q?.id ?? o?.questionId ?? d.questions.at(-1)?.id
+    Object.assign(item, { status: 'active', questionId })
+  }
+  reset()
+  filter = '全部'
+  selected.add(item.id)
+  change(() => {
+    if (k === 'O' && !item.questionId) {
+      item.questionId = id()
+      d.questions.push({ id: item.questionId, text: '', scenarios: [] })
+    }
+    d[groups[k]].push(item)
+  })
+  const el = els.get(item.id)
+  if (isMatrix()) el.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  else follow([positions[item.id]], true)
+  if (!source) editField(el.querySelector('.q-text'), item)
+}
+function extractCard(k) {
+  const source = selectionRange()
+  if (!source) return
+  dismissSelection()
+  getSelection().removeAllRanges()
+  createCard(k, undefined, source)
+}
+function removeCards() {
+  if (!selected.size) return
+  change(() => {
+    const d = g.qoc
+    d.questions = d.questions.filter((q) => !selected.has(q.id))
+    for (const q of d.questions) if (selected.has(q.parentId)) delete q.parentId
+    for (const o of d.options)
+      if (selected.has(o.questionId)) selected.add(o.id)
+    d.options = d.options.filter((o) => !selected.has(o.id))
+    d.criteria = d.criteria.filter((c) => !selected.has(c.id))
+    d.assessments = d.assessments.filter(
+      (a) => !selected.has(a.optionId) && !selected.has(a.criterionId),
+    )
+    for (const key of selected) delete g.view?.qocNodes?.[key]
+    reset()
+  })
+}
+function editField(el, item, key = 'text') {
+  if (composing || editing || !el.isConnected) return
+  editing = item
+  el.replaceChildren()
+  const input = add(el, 'textarea')
+  input.rows = 1
+  input.placeholder = el.dataset.placeholder
+  input.value = item[key] ?? ''
+  input.focus()
+  input.select()
+  function finish(ok) {
+    if (composing || editing !== item) return
+    editing = null
+    const value = input.value.trim()
+    if (replacement) {
+      applyReplacement()
+      const rows = cards(g.qoc ?? emptyQoc())
+      const updated = rows
+        .concat(rows.flatMap((q) => q.scenarios ?? []))
+        .find((n) => n.id === item.id)
+      if (!updated) return
+      item = updated
+    }
+    if (ok && value !== (item[key] ?? '')) change(() => (item[key] = value))
+    else render()
+  }
+  input.onblur = () => finish(true)
+  input.onkeydown = (e) => {
+    if (ime(e)) return
+    if (e.key === 'Escape' || (e.key === 'Enter' && !e.shiftKey)) {
+      e.preventDefault()
+      e.stopPropagation()
+      finish(e.key === 'Enter')
+    } else formatKey(e, input)
+  }
+}
+function field(parent, item, placeholder, key = 'text') {
+  const el = add(parent, 'div', 'q-text')
+  el.dataset.placeholder = placeholder
+  if (item[key]) inline(el, item[key])
+  el.tabIndex = 0
+  el.title = '点击编辑'
+  el.onclick = (e) => {
+    if (!e.target.closest('a,.wiki,textarea') && !e.shiftKey && !space)
+      editField(el, item, key)
+  }
+  el.onkeydown = (e) => {
+    if (e.key === 'Enter' && e.target === el) editField(el, item, key)
+  }
+  return el
+}
+function cycle(parent, item, key, values) {
+  const keys = Object.keys(values)
+  return button(
+    parent,
+    values[item[key]],
+    () =>
+      change(
+        () => (item[key] = keys[(keys.indexOf(item[key]) + 1) % keys.length]),
+      ),
+    'cycle ' + (item[key] === 'active' ? '' : item[key]),
+  )
+}
+function assessment(e, o, c) {
+  if (composing) return
+  if (editing) document.activeElement.blur()
+  hide()
+  const a = analysis.cells.get(pair(o.id, c.id))
+  const header = add(
+    menu,
+    'div',
+    'assess-title',
+    o.text + ' · ' + c.code + ' ' + c.text,
+  )
+  header.title = o.text
+  const input = add(menu, 'input', 'evidence')
+  input.placeholder = '证据'
+  input.value = a?.evidence ?? ''
+  function commit(status) {
+    if (composing) return
+    hide()
+    change(() => assess(g.qoc, o.id, c.id, status, input.value.trim()))
+  }
+  const row = add(menu, 'div', 'ratings')
+  for (const [status, label] of Object.entries(ratings)) {
+    const b = button(row, label, () => commit(status), status || 'missing')
+    b.setAttribute('aria-pressed', String((a?.status ?? '') === status))
+  }
+  input.onkeydown = (p) => {
+    if (!ime(p) && p.key === 'Enter' && a) commit(a.status)
+  }
+  popup(e.clientX, e.clientY, 'assess')
+  input.focus()
+}
+function renderCard(item, k, index) {
+  const d = g.qoc
+  const el = add(nodes, 'div', 'node q-card ' + k)
+  el.dataset.id = item.id
+  els.set(item.id, el)
+  el.classList.toggle('selected', selected.has(item.id))
+  const head = add(el, 'div', 'q-head')
+  add(head, 'b', '', item.code ?? k + (index + 1))
+  if (k === 'Q') {
+    const { done, total } = analysis.progress.get(item.id)
+    if (total) add(head, 'span', '', '验收 ' + done + '/' + total)
+  } else {
+    if (k === 'C') {
+      const { tested, total } = analysis.coverage.get(item.id)
+      head.title = '已评估 ' + tested + '/' + total
+    }
+    cycle(
+      head,
+      item,
+      k === 'O' ? 'status' : 'weight',
+      k === 'O' ? states : weights,
+    )
+    const port = add(el, 'div', 'port')
+    port.style.left = k === 'O' ? '100%' : '0'
+    port.style.top = '50%'
+  }
+  field(el, item, labelsQoc[k])
+  if (k === 'Q') {
+    for (const s of item.scenarios) {
+      const row = add(el, 'div', 'scenario')
+      cycle(row, s, 'status', { pending: '○', pass: '●', fail: '×' }).title = {
+        pending: '待测',
+        pass: '通过',
+        fail: '失败',
+      }[s.status]
+      field(row, s, '验收场景')
+      button(
+        row,
+        '×',
+        () => change(() => item.scenarios.splice(item.scenarios.indexOf(s), 1)),
+        'remove-scenario',
+      ).title = '删除场景'
+    }
+    const actions = add(el, 'div', 'q-actions')
+    button(actions, '+ 场景', () => {
+      const s = { id: id(), text: '', status: 'pending' }
+      change(() => item.scenarios.push(s))
+      editField(
+        els.get(item.id).querySelectorAll('.scenario .q-text')[
+          item.scenarios.length - 1
+        ],
+        s,
+      )
+    })
+    button(actions, '+ 方案', () => createCard('O', item.id))
+  } else if (k === 'O') {
+    el.onmouseenter = () => {
+      hoverOption = item.id
+      redraw()
+    }
+    el.onmouseleave = () => {
+      setTimeout(() => {
+        if (
+          hoverOption === item.id &&
+          !el.matches(':hover') &&
+          !lines.querySelector('.wire:hover')
+        ) {
+          hoverOption = null
+          if (el.isConnected) redraw()
+        }
+      }, 200)
+    }
+    field(el, item, '+ 备注', 'note').classList.add('q-note')
+    const s = analysis.stats.get(item.id)
+    if (s.untestedIds.length) {
+      const gaps = add(el, 'div', 'gap-list', '? 待测 ')
+      s.untestedIds.forEach((key, i) => {
+        const c = d.criteria.find((c) => c.id === key)
+        if (i) gaps.append(', ')
+        button(gaps, c.code, (e) => assessment(e, item, c)).title = c.text
+      })
+    }
+  }
+}
+function renderGraph() {
+  const d = g.qoc
+  for (const [k, key] of Object.entries(groups))
+    d[key].forEach((item, i) => renderCard(item, k, i))
+  const heights = new Map([...els].map(([key, el]) => [key, el.offsetHeight]))
+  positions = layoutQoc(d, heights)
+  for (const [key, el] of els) {
+    const p = positions[key]
+    Object.assign(p, g.view?.qocNodes?.[key], { id: key })
+    place(el, p)
+  }
+  drawQoc()
+}
+function svg(parent, tag, attrs) {
+  const el = document.createElementNS('http://www.w3.org/2000/svg', tag)
+  for (const [key, value] of Object.entries(attrs)) el.setAttribute(key, value)
+  parent.append(el)
+  return el
+}
+function drawQoc() {
+  lines.replaceChildren()
+  const d = g.qoc
+  const ordered = d.options
+    .slice()
+    .sort((a, b) => positions[a.id].y - positions[b.id].y)
+  function wire(from, to, status, slot = 0, count = 1) {
+    const a = positions[from.id],
+      b = positions[to.id]
+    const start = a.x + els.get(from.id).offsetWidth,
+      end = b.x
+    const sy = a.y + (els.get(from.id).offsetHeight * (slot + 1)) / (count + 1)
+    const row = ordered.indexOf(from)
+    const ty =
+      b.y +
+      els.get(to.id).offsetHeight *
+        (row < 0 ? 0.5 : (row + 1) / (ordered.length + 1))
+    // Fan out both ends, giving every assessment a separate vertical lane.
+    const lane = (slot * ordered.length + row + 0.5) / (count * ordered.length)
+    const mid =
+      row < 0
+        ? start + (end - start) * (0.35 + (0.3 * (slot + 1)) / (count + 1))
+        : start + 30 + (end - start - 42) * lane
+    const path = rounded(
+      [
+        [start, sy],
+        [mid, sy],
+        [mid, ty],
+        [end, ty],
+      ],
+      12,
+    )
+    const group = svg(lines, 'g', {
+      class: 'wire ' + (status === null ? 'branch' : status || 'missing'),
+    })
+    svg(group, 'path', { d: path })
+    if (status === null) return
+    const aCell = analysis.cells.get(pair(from.id, to.id))
+    svg(group, 'title', {}).textContent = [
+      from.text,
+      to.text,
+      ratings[status],
+      aCell?.evidence,
+    ]
+      .filter(Boolean)
+      .join(' · ')
+    svg(group, 'path', { d: path, class: 'hit' })
+    const cx = start + 18
+    svg(group, 'circle', { cx, cy: sy, r: 9 })
+    svg(group, 'text', {
+      x: cx,
+      y: sy + 4,
+      'text-anchor': 'middle',
+    }).textContent = signs[status] ?? '?'
+    group.onmouseleave = (e) => {
+      if (hoverOption === from.id && !e.relatedTarget?.closest?.('.wire,.O')) {
+        hoverOption = null
+        drawQoc()
+      }
+    }
+    group.onpointerdown = (e) => {
+      e.stopPropagation()
+      e.preventDefault()
+      assessment(e, from, to)
+    }
+  }
+  for (const q of d.questions) {
+    const options = d.options
+      .filter((o) => o.questionId === q.id)
+      .sort((a, b) => positions[a.id].y - positions[b.id].y)
+    options.forEach((o, i) => wire(q, o, null, i, options.length))
+  }
+  for (const o of d.options) {
+    const ghost =
+      o.status !== 'rejected' &&
+      (showGaps || selected.has(o.id) || hoverOption === o.id)
+    analysis.criteria.forEach((c, i) => {
+      const a = analysis.cells.get(pair(o.id, c.id))
+      if (a || ghost) wire(o, c, a?.status ?? '', i, analysis.criteria.length)
+    })
+  }
+}
+function linkCriterion(e, key) {
+  const o = g.qoc.options.find((o) => o.id === key)
+  if (!o) return
+  const path = svg(lines, 'path', { class: 'draft-wire' })
+  const [sx, sy] = point(e)
+  track(
+    (p) => {
+      path.setAttribute('d', 'M' + [sx, sy] + ' L' + point(p))
+      target(p)
+    },
+    (p) => {
+      const key = target(p)
+      const c = g.qoc.criteria.find((c) => c.id === key)
+      els.forEach((el) => el.classList.remove('target'))
+      path.remove()
+      if (c) assessment(p, o, c)
+    },
+  )
+}
+function renderMatrix() {
+  const { criteria, cells, stats } = analysis,
+    d = g.qoc
+  const tools = add(matrix, 'div', 'matrix-tools')
+  for (const label of ['全部', '仅看待测', '隐藏已淘汰']) {
+    button(tools, label, () => {
+      filter = label
+      render()
+    }).setAttribute('aria-pressed', String(filter === label))
+  }
+  const base = d.options.find((o) => o.id === baseline)
+  const table = add(matrix, 'table')
+  const header = add(add(table, 'thead'), 'tr')
+  add(header, 'th', '', '方案')
+  for (const c of criteria) {
+    const th = add(header, 'th')
+    els.set(c.id, th)
+    const head = add(th, 'div', 'q-head')
+    add(head, 'b', '', c.code)
+    cycle(head, c, 'weight', weights)
+    field(th, c, '标准')
+  }
+  add(header, 'th', '', '汇总')
+  for (const [i, q] of d.questions.entries()) {
+    const body = add(table, 'tbody')
+    const group = add(add(body, 'tr'), 'th', 'q-group')
+    group.colSpan = criteria.length + 2
+    els.set(q.id, group)
+    const title = add(group, 'div', 'q-head')
+    add(title, 'b', '', 'Q' + (i + 1))
+    field(title, q, '问题')
+    button(title, '+ 方案', () => createCard('O', q.id))
+    for (const o of d.options) {
+      const s = stats.get(o.id)
+      if (
+        o.questionId !== q.id ||
+        (filter === '仅看待测' && !s.untestedIds.length) ||
+        (filter === '隐藏已淘汰' && o.status === 'rejected')
+      )
+        continue
+      const row = add(body, 'tr', base === o ? 'baseline' : '')
+      els.set(o.id, row)
+      const th = add(row, 'th')
+      field(th, o, '方案')
+      const actions = add(th, 'div', 'q-actions')
+      cycle(actions, o, 'status', states)
+      button(actions, base === o ? '基准' : '设为基准', () => {
+        baseline = base === o ? null : o.id
+        render()
+      })
+      for (const c of criteria) {
+        const a = cells.get(pair(o.id, c.id))
+        const td = add(
+          row,
+          'td',
+          a?.status ?? (o.status === 'rejected' ? '' : 'missing'),
+        )
+        const cell = button(
+          td,
+          a ? ratings[a.status] : o.status === 'rejected' ? '—' : '? 待测',
+          (e) => assessment(e, o, c),
+          'cell',
+        )
+        if (a?.evidence) add(cell, 'small', '', a.evidence).title = a.evidence
+        const other = base && base !== o && cells.get(pair(base.id, c.id))
+        if (a && other) {
+          const values = { pass: 1, warn: 0, fail: -1 }
+          const delta = values[a.status] - values[other.status]
+          add(
+            cell,
+            'small',
+            '',
+            delta > 0 ? '优于基准' : delta < 0 ? '低于基准' : '同基准',
+          )
+        }
+      }
+      const total = add(row, 'td', 'summary', summary(s))
+      if (s.mustFailCount)
+        add(total, 'div', 'fail', '硬约束失败 ' + s.mustFailCount)
+    }
+  }
+  if (!d.questions.length) button(matrix, '+ 问题', () => createCard('Q'))
+}
+function renderQoc() {
+  g.qoc ??= emptyQoc()
+  analysis = analyze(g.qoc)
+  hoverOption = null
+  lines.replaceChildren()
+  stateBar.hidden = true
+  if (isMatrix()) renderMatrix()
+  else renderGraph()
+  if (focal) setFocus(getNode(focal), true)
+  toolbar()
+  paint()
+  renderOutline()
 }
 
 const library = $('#library'),
@@ -2895,12 +3526,16 @@ function iconMarkup(key) {
   )
 }
 function updateLibraryTitle() {
-  libraryButton.querySelector('span').textContent =
-    name
-      ?.split('/')
-      .pop()
-      .replace(/-[0-9a-f-]{36}$/, '') || '笔记库'
-  libraryButton.title = '笔记库 · ' + (name || '')
+  hostTitle.replaceChildren()
+  if (!name) return
+  const title = button(
+    hostTitle,
+    name + '.md',
+    () => editName(hostTitle, name),
+    'file-name',
+  )
+  title.title = io.editor ? '由编辑器管理' : '点击重命名'
+  title.disabled = io.editor
 }
 async function flushNote() {
   if (composing) return false
@@ -2933,10 +3568,17 @@ async function refreshLibrary() {
   drawList()
 }
 function editName(row, old) {
+  if (composing) return
+  document.querySelector('.note-name')?.blur()
   row.replaceChildren()
   const input = add(row, 'input', 'note-name')
-  input.placeholder = '子目录/新笔记'
-  input.value = old || ''
+  input.placeholder = '输入文件名，回车创建'
+  input.value = old || nextName(entries)
+  input.onblur = () => {
+    if (input.disabled || composing) return
+    if (row === hostTitle) updateLibraryTitle()
+    else drawList()
+  }
   input.focus()
   input.select()
   input.onkeydown = (e) => {
@@ -2946,22 +3588,38 @@ function editName(row, old) {
       drawList()
     }
     if (e.key === 'Enter' && !input.disabled) {
-      const value = input.value.trim() || '未命名-' + id()
-      if (old && (!input.value.trim() || value === old)) {
+      const value = input.value.trim().replace(/\.md$/i, '')
+      if (!value || value === old) {
         input.blur()
         return drawList()
       }
       input.disabled = true
       operate(async () => {
-        const result = old
-          ? await io.renameNote(old, value)
-          : await io.createNote(value)
+        // An untouched first page in an empty vault has no files to move.
+        const draft =
+          old === name &&
+          !g.raw &&
+          !g.nodes.length &&
+          !g.assets.length &&
+          !g.qoc &&
+          !(await io.getNoteMeta(old))
+        const result =
+          old && !draft
+            ? await io.renameNote(old, value)
+            : await io.createNote(value)
         search.value = ''
         if (old && old !== name) await refreshLibrary()
-        else await openNote(result.name, true)
+        else await openNote(result.name)
       }).finally(() => {
         input.disabled = false
-        input.focus()
+        if (input.isConnected) {
+          input.focus()
+          if (row === hostTitle) {
+            input.setCustomValidity('名称不可用')
+            input.reportValidity()
+            input.oninput = () => input.setCustomValidity('')
+          }
+        }
       })
     }
   }
@@ -3029,7 +3687,11 @@ function drawList() {
           await io.deleteNote(n.name)
           if (name === n.name) {
             name = null
-            await openNote(next || '未命名-' + id())
+            if (next) await openNote(next)
+            else
+              await openNote(
+                (await io.createNote(nextName(await io.listNotes()))).name,
+              )
           } else await refreshLibrary()
         })
       })
@@ -3038,6 +3700,7 @@ function drawList() {
 }
 function setLibrary(open) {
   library.hidden = !open
+  if (isQoc() && !isMatrix() && els.size && innerWidth >= 960) fitCards()
   libraryButton.setAttribute('aria-expanded', String(open))
   if (io.host === 'orca') io.setLibraryOpen(open).catch(() => {})
   else
@@ -3052,12 +3715,14 @@ function setLibrary(open) {
   }
 }
 async function initLibrary() {
-  const bar = $('.host-bar') || add(document.body, 'header', 'web-bar')
-  libraryButton = icon(bar, 'folder', '笔记库', () =>
+  const bar = $('.host-bar') || add(document.body, 'header', 'host-bar web-bar')
+  libraryButton = icon(bar, 'folder', '展开/收起笔记库', () =>
     setLibrary(library.hidden),
   )
   bar.prepend(libraryButton)
-  add(libraryButton, 'span')
+  hostTitle = add(bar, 'div', 'file-slot')
+  libraryButton.after(hostTitle)
+  setupModes(bar)
   updateLibraryTitle()
   libraryButton.setAttribute('aria-expanded', 'false')
   search.insertAdjacentHTML('beforebegin', iconMarkup('search'))
@@ -3065,6 +3730,7 @@ async function initLibrary() {
     if (!composing) drawList()
   }
   $('#new-note').onclick = () => {
+    if (composing) return
     drawList()
     const row = add(list, 'div', 'note-row')
     list.prepend(row)
@@ -3072,13 +3738,6 @@ async function initLibrary() {
     editName(row)
   }
   const footer = $('#library-footer')
-  templates.forEach(([title], index) =>
-    button(footer, title, () =>
-      operate(async () =>
-        openNote((await io.createFromTemplate(index)).name, true),
-      ),
-    ),
-  )
   if (io.pickVault) {
     const row = add(footer, 'div', 'vault-dir')
     add(row, 'span', '', io.dir)
@@ -3103,7 +3762,6 @@ async function start() {
     document.body.classList.add('no-note')
     if (io.host === 'desktop') document.body.classList.add('desktop')
     const bar = add(document.body, 'header', 'host-bar')
-    hostTitle = button(bar, '笔记', picker)
     button(bar, '原文', () => {
       if (!panel.hidden) toggleOutline()
       toggleDrawer()
@@ -3134,7 +3792,7 @@ async function start() {
   const initial = await io.start()
   await initLibrary()
   if (initial) await openNote(initial)
-  else if (library.hidden) await picker()
+  else if (library.hidden) setLibrary(true)
 }
 start().catch(() => {
   unsaved = true

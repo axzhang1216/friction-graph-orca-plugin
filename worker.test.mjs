@@ -18,9 +18,23 @@ test('vault CRUD, assets, three-stage split and read-only audit', async () => {
   process.env.FG_OFFLINE_ONLY = '1'
   try {
     assert.deepEqual(await call('listNotes'), [])
-    const { name } = await call('createFromTemplate', { index: 1 })
+    const { name } = await call('createNote', { name: '试验' })
     const { audit, vault, ...g } = await call('getNote', { name })
-    assert.equal(g.nodes.length, 5)
+    g.nodes = ['条件一', '条件二', '结论', '等价', '互斥'].map((text, i) => ({
+      id: 'n' + i,
+      text,
+      x: i * 240,
+      y: 80,
+      kind: 'statement',
+    }))
+    g.edges = ['condition', 'causal', 'equivalent', 'exclusive'].map(
+      (type, i) => ({
+        id: 'e' + i,
+        type,
+        from: 'n' + i,
+        to: 'n' + (i < 2 ? 2 : i + 1),
+      }),
+    )
     g.raw = '---\ntitle: 测试\n---\n因为下雨，所以带伞。'
     await call('saveNote', { name, g, vault })
     assert.equal((await call('listNotes'))[0].name, name)
@@ -105,7 +119,7 @@ test('workspace vault and independent editor command', async () => {
   try {
     assert.equal(await w.request('fg.listNotes', {}), null)
     mkdirSync(join(path, 'vault'))
-    const { name } = await w.request('fg.createFromTemplate', { index: 0 })
+    const { name } = await w.request('fg.createNote', { name: '草稿' })
     assert.equal((await w.request('fg.openInEditor', { name })).opened, true)
     await w.command('friction-graph.openPanel')
     assert.deepEqual(w.refusals, [])

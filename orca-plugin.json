@@ -3,7 +3,7 @@
   "execution": "trusted-worker",
   "id": "friction-graph",
   "name": "FrictionGraph",
-  "version": "0.2.4",
+  "version": "0.3.0",
   "engines": {
     "orca": ">=1.4.291"
   },

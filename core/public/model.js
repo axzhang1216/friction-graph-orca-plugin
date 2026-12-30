@@ -1,3 +1,4 @@
+import { emptyQoc, exportQoc } from './qoc.js'
 import { transport } from './transport.js'
 export const shapes = ['elbow', 'straight', 'curve']
 export const types = [
@@ -11,6 +12,13 @@ export const typeLabels = ['因果', '顺序', '条件', '等价', '互斥']
 export const symmetric = (type) => type === 'equivalent' || type === 'exclusive'
 export const kinds = ['statement', 'negative', 'open']
 export const id = () => crypto.randomUUID()
+export function nextName(entries) {
+  const used = new Set(entries.map((n) => n.name))
+  let name = '未命名笔记'
+  for (let i = 2; used.has(name); i++) name = '未命名笔记 ' + i
+  return name
+}
+export const graphMode = (g) => g.mode ?? 'causal'
 export const blank = () => ({
   raw: '',
   nodes: [],
@@ -125,6 +133,7 @@ export function outline(g) {
 }
 
 export function markdown(g, rows = outline(g)) {
+  if (graphMode(g) === 'qoc') return exportQoc(g.qoc ?? emptyQoc())
   const lines = []
   let previous
   for (const [i, n] of rows.entries()) {

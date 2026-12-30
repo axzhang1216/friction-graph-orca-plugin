@@ -55,3 +55,34 @@ test('editor merges overlapping saves by node and edge id and remembers camera',
     host.dispose()
   }
 })
+
+test('QOC editor merges independent cells and resolves concurrent criterion numbers', () => {
+  const qoc = {
+    questions: [{ id: 'q', text: '问题', scenarios: [] }],
+    options: [{ id: 'o', text: '方案', questionId: 'q', status: 'active' }],
+    criteria: [],
+    assessments: [],
+  }
+  const base = { mode: 'qoc', qoc, nodes: [], edges: [], assets: [], order: [] }
+  const variant = (id) => {
+    const g = structuredClone(base)
+    g.qoc.criteria.push({ id, code: 'C1', text: id, weight: 'must' })
+    g.qoc.assessments.push({
+      id: 'a' + id,
+      optionId: 'o',
+      criterionId: id,
+      status: 'pass',
+      evidence: id,
+    })
+    return g
+  }
+  const result = merge(base, variant('outer'), variant('inner'))
+  assert.deepEqual(
+    result.qoc.criteria.map((c) => c.code),
+    ['C1', 'C2'],
+  )
+  assert.deepEqual(
+    result.qoc.assessments.map((a) => a.evidence),
+    ['outer', 'inner'],
+  )
+})

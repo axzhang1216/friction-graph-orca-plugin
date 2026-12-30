@@ -292,7 +292,7 @@ function orthogonal(s, t, axis, rects) {
   }
   return [s, p, q, t]
 }
-function rounded(points, radius) {
+export function rounded(points, radius) {
   const pts = []
   for (const p of points) {
     const a = pts.at(-2),

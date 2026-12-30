@@ -123,11 +123,17 @@ const storage = autosave(
       ...g,
       view: initialView
         ? {
+            arrangeDirection: direction(),
             zoom: initialView.z,
             pan: { x: initialView.x, y: initialView.y },
             drawerCollapsed: initialView.closed,
           }
-        : { zoom: z, pan: { x, y }, drawerCollapsed: drawer.hidden },
+        : {
+            arrangeDirection: direction(),
+            zoom: z,
+            pan: { x, y },
+            drawerCollapsed: drawer.hidden,
+          },
     },
     uploads: uploads + retryUploads.length,
   }),
@@ -203,6 +209,7 @@ async function openNote(key, template = false) {
   audit = data.audit
   delete data.audit
   g = data
+  if (g.view) delete g.view.routes
   name = key
   undo = []
   redo = []
@@ -761,42 +768,52 @@ function newNode(coords) {
   if (!coords) follow([node])
   edit(node, true, !coords, anchor)
 }
-function tidy() {
-  if (!g.nodes.length || request || composing) return
+const direction = () => (g.view?.arrangeDirection === 'TB' ? 'TB' : 'LR')
+let arranging = false
+async function tidy(dir = direction()) {
+  if (arranging || !g.nodes.length || request || composing) return
   document.activeElement.blur()
-  reset()
-  clearFocus()
-  const measured = measureNodes()
-  const layout = autoArrange(measured, g.edges, g.assets)
-  const { width, bar } = viewport()
-  const right = Math.max(
-    ...layout.map(
-      (n) =>
-        n.x +
-        Math.max(
-          n.width,
-          els.get(n.id).querySelector('.rack')?.offsetWidth || 0,
-        ),
-    ),
-  )
-  const bottom = Math.max(
-    ...layout.map(
-      (n) => n.y + n.height + (els.get(n.id).querySelector('.rack') ? 40 : 0),
-    ),
-  )
-  history({ x, y, z })
-  layout.forEach(({ x, y }, i) => Object.assign(g.nodes[i], { x, y }))
-  z = Math.max(
-    0.45,
-    Math.min(1.05, (width - 48) / (right - 48), (bar.top - 48) / (bottom - 48)),
-  )
-  x = (width - (right + 48) * z) / 2
-  y = (bar.top - (bottom + 48) * z) / 2
-  main.classList.add('following')
-  clearTimeout(follow.timer)
-  follow.timer = setTimeout(() => main.classList.remove('following'), 230)
-  render()
-  save()
+  const current = g,
+    revision = storage.revision
+  arranging = true
+  toolbar()
+  try {
+    const layout = await autoArrange(measureNodes(), g.edges, g.assets, dir)
+    if (
+      g !== current ||
+      storage.revision !== revision ||
+      request ||
+      editing ||
+      composing ||
+      main.classList.contains('drag')
+    )
+      return
+    reset()
+    clearFocus()
+    const { width, bar } = viewport()
+    history({ x, y, z })
+    // The autosave view whitelist keeps transient routes inside undo history.
+    g.view = { arrangeDirection: dir, routes: layout.routes }
+    layout.nodes.forEach(({ x, y }, i) => Object.assign(g.nodes[i], { x, y }))
+    z = Math.max(
+      0.45,
+      Math.min(
+        1.05,
+        (width - 48) / layout.width,
+        (bar.top - 48) / layout.height,
+      ),
+    )
+    x = width / 2 - (48 + layout.width / 2) * z
+    y = bar.top / 2 - (48 + layout.height / 2) * z
+    main.classList.add('following')
+    clearTimeout(follow.timer)
+    follow.timer = setTimeout(() => main.classList.remove('following'), 230)
+    render()
+    save()
+  } finally {
+    arranging = false
+    toolbar()
+  }
 }
 function makeNode() {
   const source = selectionRange()
@@ -1321,12 +1338,14 @@ function toolbar() {
   )
   select.setAttribute('aria-pressed', String(selecting))
   main.classList.toggle('selecting', selecting)
-  tool(
-    '重排',
-    '自动重排',
-    'M1 5H6V11H1Z M10 1H15V6H10Z M10 10H15V15H10Z M6 8H8V3.5H10 M8 8V12.5H10',
-    tidy,
-  ).disabled = !g.nodes.length
+  const pair = add(nav, 'div', 'arrange')
+  const run = button(pair, '重排', () => tidy())
+  run.title = '自动重排'
+  const down = direction() === 'TB'
+  const toggle = button(pair, down ? '↓' : '→', () => tidy(down ? 'LR' : 'TB'))
+  toggle.title = down ? '切换为从左到右' : '切换为从上到下'
+  toggle.setAttribute('aria-label', toggle.title)
+  run.disabled = toggle.disabled = arranging || !g.nodes.length
   button(nav, '大纲', toggleOutline)
   button(nav, exported ? '已导出' : '导出', download)
   button(
@@ -1743,7 +1762,12 @@ function accept() {
 }
 function rememberView() {
   if (name && !request)
-    io.view({ zoom: z, pan: { x, y }, drawerCollapsed: drawer.hidden })
+    io.view({
+      arrangeDirection: direction(),
+      zoom: z,
+      pan: { x, y },
+      drawerCollapsed: drawer.hidden,
+    })
 }
 function transform() {
   rememberView()
@@ -1850,7 +1874,7 @@ function place(el, n) {
   el.style.top = n.y + 'px'
 }
 function redraw() {
-  draw(lines, els, allEdges(), chosen)
+  draw(lines, els, allEdges(), chosen, g.view?.routes)
   chooseState()
   nodes.querySelectorAll(':scope > .audit-pin').forEach((el) => el.remove())
   const edges = new Map(g.edges.map((e) => [e.id, e]))
@@ -2367,7 +2391,12 @@ main.onpointerdown = (e) => {
   let moved = false
   function move(p, release = false) {
     if (!initial.size || (!moved && Math.hypot(dx(p), dy(p)) < 5)) return
-    if (!moved) history()
+    if (!moved) {
+      history()
+      for (const e of g.edges)
+        if (initial.has(e.from) || initial.has(e.to))
+          g.view?.routes?.delete(e.id)
+    }
     moved = true
     main.classList.add('drag')
     translate(g.nodes, initial, dx(p) / z, dy(p) / z, release)

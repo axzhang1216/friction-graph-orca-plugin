@@ -1700,3 +1700,30 @@ main.selecting {
 .edge .note {
   pointer-events: none;
 }
+
+nav .arrange {
+  display: flex;
+  align-items: center;
+  border-radius: var(--r-pill);
+  background: var(--surface-sunk);
+}
+nav .arrange button {
+  padding-inline: 9px;
+}
+nav .arrange button + button {
+  font-size: 16px;
+  padding-block: 6px;
+}
+nav .arrange::before {
+  content: '';
+  width: 1px;
+  height: 14px;
+  background: var(--hairline-strong);
+  order: 1;
+}
+nav .arrange button:last-child {
+  order: 2;
+}
+nav .arrange button:active {
+  transform: scale(0.97);
+}

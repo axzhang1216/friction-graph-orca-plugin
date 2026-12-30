@@ -360,13 +360,30 @@ export function pathHits(path, rect) {
   return false
 }
 // Path anchors include the marker overhang and round stroke caps.
-export function route(a, b, rects, shift, link, i, shape = 'elbow') {
+export function route(a, b, rects, shift, link, i, shape = 'elbow', points) {
+  const startGap = i === 2 ? 11.7 : 3 + width[i] / 2
+  const endGap = [11.3, 5.5, 5.5, 4.75, 5, 4.75][i]
+  if (shape === 'elbow' && points) {
+    // Compact text or editing can shrink a card away from its original port.
+    const inset = (box, p, q, d) => {
+      const axis = Math.abs(q[0] - p[0]) > Math.abs(q[1] - p[1]) ? 0 : 1
+      const cross = 1 - axis
+      if (p[cross] < box[cross] + 3 || p[cross] > box[cross + 2] - 3) return
+      const sign = Math.sign(q[axis] - p[axis])
+      const end = [...p]
+      end[axis] = box[axis + (sign > 0 ? 2 : 0)] + d * sign
+      return end
+    }
+    const start = inset(a, points[0], points[1], startGap)
+    const end = inset(b, points.at(-1), points.at(-2), endGap)
+    if (start && end) return rounded([start, ...points.slice(1, -1), end], 9)
+  }
   const axis = link.horizontal ? 0 : 1
   const sign = link.s[axis] === a[axis] ? -1 : 1
   const advance = (point, d) =>
     point.map((v, k) => (k === axis ? v + d * sign : v))
-  const s = advance(link.s, i === 2 ? 11.7 : 3 + width[i] / 2)
-  const t = advance(link.t, -[11.3, 5.5, 5.5, 4.75, 5, 4.75][i])
+  const s = advance(link.s, startGap)
+  const t = advance(link.t, -endGap)
   if (shape === 'straight') return 'M' + s + ' L ' + t
   if (shape === 'elbow') {
     const gap = (t[axis] - s[axis]) * sign
@@ -430,7 +447,7 @@ export function route(a, b, rects, shift, link, i, shape = 'elbow') {
   }
   return 'M' + s + 'C' + p + ' ' + q + ' ' + t
 }
-export function draw(svg, els, edges, chosen) {
+export function draw(svg, els, edges, chosen, routes) {
   svg.innerHTML = defs()
   for (const el of els.values()) {
     el.style.minWidth = ''
@@ -473,7 +490,14 @@ export function draw(svg, els, edges, chosen) {
     const desired = center + 14 * (group.indexOf(e) - (group.length - 1) / 2)
     const shift = (desired - midpoint(link)) / 0.75
     const i = types.includes(e.type) ? types.indexOf(e.type) : 5
-    const d = route(a, b, [...boxes.values()], shift, link, i, e.shape)
+    const cached = routes?.get(e.id)
+    const points =
+      cached?.from === e.from &&
+      cached.to === e.to &&
+      !svg.parentElement.classList.contains('tiny')
+        ? cached.points
+        : undefined
+    const d = route(a, b, [...boxes.values()], shift, link, i, e.shape, points)
     const color = 'var(--' + colors[i] + ')'
     svg.insertAdjacentHTML(
       'beforeend',

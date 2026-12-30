@@ -1,3 +1,4 @@
+import ELK from './elk.js'
 // World coordinates, independent of DOM and zoom. Supply measured width/height
 // where available. Only unpositioned nodes move unless newIds is explicit.
 const snap = (v) => Math.round(v / 8) * 8
@@ -64,7 +65,7 @@ export function incrementalLayout({
     edges.length &&
     nodes.length > 1
   ) {
-    const layout = autoArrange(nodes, edges)
+    const layout = incrementalLayout({ nodes, edges, newIds })
     const right = Math.max(...layout.map((n) => n.x + pending.get(n.id).w))
     const bottom = Math.max(...layout.map((n) => n.y + pending.get(n.id).h))
     const { width, height, x, y, z, bar } = viewport
@@ -284,103 +285,176 @@ function visibleSpot(
   return best
 }
 
-export function autoArrange(nodes, edges, assets = []) {
-  const boxes = new Map(nodes.map((n) => [n.id, footprint(n, assets)]))
-  // Collapse symmetric families into contiguous blocks before ranking.
-  const blocks = new Map(
-    nodes.map((n) => [
-      n.id,
-      { ids: [n.id], parents: new Set(), children: new Set(), rank: 0 },
-    ]),
+let elk
+const options = {
+  'elk.algorithm': 'layered',
+  'elk.edgeRouting': 'ORTHOGONAL',
+  'elk.layered.layering.strategy': 'NETWORK_SIMPLEX',
+  'elk.layered.nodePlacement.strategy': 'BRANDES_KOEPF',
+  'elk.layered.nodePlacement.bk.fixedAlignment': 'BALANCED',
+  'elk.layered.nodePlacement.bk.edgeStraightening': 'IMPROVE_STRAIGHTNESS',
+  'elk.layered.cycleBreaking.strategy': 'GREEDY_MODEL_ORDER',
+  'elk.layered.considerModelOrder.strategy': 'NODES_AND_EDGES',
+  'elk.layered.crossingMinimization.strategy': 'LAYER_SWEEP',
+  'elk.layered.crossingMinimization.forceNodeModelOrder': 'true',
+  'elk.layered.unnecessaryBendpoints': 'true',
+  'elk.layered.mergeEdges': 'false',
+  'elk.separateConnectedComponents': 'true',
+  'elk.aspectRatio': '1.6',
+  'elk.layered.spacing.nodeNodeBetweenLayers': '88',
+  'elk.spacing.nodeNode': '40',
+  'elk.spacing.edgeNode': '28',
+  'elk.layered.spacing.edgeNodeBetweenLayers': '32',
+  'elk.spacing.edgeEdge': '16',
+  'elk.layered.spacing.edgeEdgeBetweenLayers': '16',
+  'elk.spacing.componentComponent': '72',
+}
+export async function autoArrange(nodes, edges, assets = [], direction = 'LR') {
+  const down = direction === 'TB'
+  const ordered = [...nodes].sort((a, b) =>
+    down ? a.x - b.x || a.y - b.y : a.y - b.y || a.x - b.x,
   )
+  const boxes = new Map(ordered.map((n) => [n.id, footprint(n, assets)]))
+  const groups = new Map(
+    ordered.map((n) => [n.id, { members: [], ports: [], width: 0, height: 0 }]),
+  )
+  const connected = new Set()
   for (const e of edges) {
-    const a = blocks.get(e.from),
-      b = blocks.get(e.to)
-    if (a === b || !['equivalent', 'exclusive'].includes(e.type)) continue
-    for (const id of b.ids) {
-      a.ids.push(id)
-      blocks.set(id, a)
-    }
+    connected.add(e.from)
+    connected.add(e.to)
+    if (!['equivalent', 'exclusive'].includes(e.type)) continue
+    const a = groups.get(e.from),
+      b = groups.get(e.to)
+    if (a !== b)
+      for (const [id, group] of groups) if (group === b) groups.set(id, a)
   }
-  for (const e of edges) {
-    const a = blocks.get(e.from),
-      b = blocks.get(e.to)
-    if (a === b) continue
-    a.children.add(b)
-    b.parents.add(a)
-  }
-  const remaining = new Set(blocks.values()),
+  const children = [],
     singles = []
-  let top = 48
-  for (const root of remaining) {
-    const component = new Set([root])
-    for (const a of component) {
-      remaining.delete(a)
-      for (const b of [...a.parents, ...a.children]) component.add(b)
-    }
-    if (component.size === 1 && root.ids.length === 1) {
-      singles.push(boxes.get(root.ids[0]))
+  for (const [id, group] of groups) {
+    const b = boxes.get(id)
+    if (!connected.has(id)) {
+      singles.push(b)
       continue
     }
-    const layers = []
-    while (component.size) {
-      // Break a cycle at the first remaining vertex.
-      const a =
-        [...component].find(
-          (b) => ![...b.parents].some((p) => component.has(p)),
-        ) ?? component.values().next().value
-      component.delete(a)
-      ;(layers[a.rank] ??= []).push(a)
-      for (const b of a.children)
-        if (component.has(b)) b.rank = Math.max(b.rank, a.rank + 1)
+    if (!group.members.length) {
+      group.id = 'n' + children.length
+      children.push(group)
     }
-    const index = new Map()
-    const number = (layer) => layer.forEach((a, i) => index.set(a, i))
-    layers.forEach(number)
-    for (const direction of ['parents', 'children']) {
-      for (const layer of direction === 'parents'
-        ? layers
-        : [...layers].reverse()) {
-        const center = (a) =>
-          a[direction].size
-            ? [...a[direction]].reduce((s, b) => s + index.get(b), 0) /
-              a[direction].size
-            : index.get(a)
-        layer.sort((a, b) => center(a) - center(b))
-        number(layer)
-      }
-    }
-    const columns = layers.map((layer) =>
-      layer.flatMap((a) => a.ids.map((id) => boxes.get(id))),
-    )
-    const heights = columns.map((col) =>
-      col.reduce((h, b) => h + ceil(b.h + 64), 0),
-    )
-    const height = Math.max(...heights)
-    let x = 48
-    columns.forEach((col, i) => {
-      let y = top + snap((height - heights[i]) / 2)
-      for (const b of col) {
-        Object.assign(b, { x, y })
-        y += ceil(b.h + 64)
-      }
-      x += ceil(Math.max(...col.map((b) => b.w)) + 88)
-    })
-    top += height + 56
+    b.x = down && group.width ? group.width + 24 : 0
+    b.y = !down && group.height ? group.height + 24 : 0
+    group.width = Math.max(group.width, b.x + ceil(b.w))
+    group.height = Math.max(group.height, b.y + ceil(b.h))
+    group.members.push(id)
   }
-  const cols = Math.ceil(Math.sqrt(singles.length))
-  const stride = ceil(Math.max(0, ...singles.map((b) => b.w)) + 40)
-  let bottom = top
+  // Fixed ports keep external links attached to the correct member of a pair.
+  const slots = new Map()
+  function port(id, out, index) {
+    const group = groups.get(id)
+    if (group.members.length === 1) return group.id
+    const b = boxes.get(id)
+    const side = down ? (out ? 'SOUTH' : 'NORTH') : out ? 'EAST' : 'WEST'
+    const key = side + id
+    if (!slots.has(key)) slots.set(key, { peers: [], size: down ? b.w : b.h })
+    const { peers } = slots.get(key)
+    const p = {
+      id: 'p' + index + side,
+      width: 0,
+      height: 0,
+      x: down ? b.x + b.w / 2 : out ? group.width : 0,
+      y: down ? (out ? group.height : 0) : b.y + b.h / 2,
+      layoutOptions: { 'elk.port.side': side },
+    }
+    group.layoutOptions = { 'elk.portConstraints': 'FIXED_POS' }
+    peers.push(p)
+    group.ports.push(p)
+    return p.id
+  }
+  const links = []
+  edges.forEach(({ from, to }, i) => {
+    if (groups.get(from) === groups.get(to)) return
+    links.push({
+      id: 'e' + i,
+      sources: [port(from, true, i)],
+      targets: [port(to, false, i)],
+    })
+  })
+  const order = new Map(ordered.map((n, i) => [n.id, i]))
+  const rank = (link, key) => order.get(edges[Number(link.id.slice(1))][key])
+  links.sort(
+    (a, b) =>
+      rank(a, 'from') - rank(b, 'from') || rank(a, 'to') - rank(b, 'to'),
+  )
+  for (const { peers, size } of slots.values()) {
+    if (peers.length < 2) continue
+    const axis = down ? 'x' : 'y'
+    peers.forEach((p, i) => {
+      p[axis] +=
+        Math.min(14, (size - 20) / (peers.length - 1)) *
+        (i - (peers.length - 1) / 2)
+    })
+  }
+  elk ??= new ELK()
+  const run = (ratio) =>
+    elk.layout({
+      id: 'root',
+      layoutOptions: {
+        ...options,
+        'elk.aspectRatio': ratio,
+        'elk.direction': down ? 'DOWN' : 'RIGHT',
+      },
+      children: children.map(({ members, ...node }) => node),
+      edges: links,
+    })
+  let graph = await run(options['elk.aspectRatio'])
+  // ELK can stack wide independent components in one tall column.
+  if (graph.height * 1.4 > graph.width && children.length > 1) {
+    const wide = await run('3.2')
+    if (wide.height < graph.height) graph = wide
+  }
+  for (const node of graph.children) {
+    for (const id of children[Number(node.id.slice(1))].members) {
+      const b = boxes.get(id)
+      b.x += 48 + snap(node.x)
+      b.y += 48 + snap(node.y)
+    }
+  }
+  const routes = new Map()
+  for (const edge of graph.edges) {
+    const e = edges[Number(edge.id.slice(1))]
+    const section = edge.sections[0]
+    const points = [
+      section.startPoint,
+      ...(section.bendPoints ?? []),
+      section.endPoint,
+    ].map((p) => [48 + Math.round(p.x), 48 + Math.round(p.y)])
+    routes.set(e.id, { from: e.from, to: e.to, points })
+  }
+  const stride = ceil(Math.max(0, ...singles.map((b) => b.w)) + 32)
+  const columns = Math.max(
+    1,
+    Math.ceil(Math.sqrt(singles.length * 1.6)),
+    Math.floor(graph.width / stride),
+  )
+  let top = children.length ? 48 + ceil(graph.height) + 56 : 48,
+    bottom = top
   singles.forEach((b, i) => {
-    if (i % cols === 0) top = bottom
-    b.x = 48 + (i % cols) * stride
+    if (i % columns === 0) top = bottom
+    b.x = 48 + (i % columns) * stride
     b.y = top
     bottom = Math.max(bottom, top + ceil(b.h + 32))
   })
-  return nodes.map((n) => {
-    const { x, y } = boxes.get(n.id)
-    return { ...n, x, y }
-  })
+  return {
+    nodes: nodes.map((n) => {
+      const { x, y } = boxes.get(n.id)
+      return { ...n, x, y }
+    }),
+    routes,
+    width: Math.max(
+      graph.width,
+      Math.min(columns, singles.length) * stride - 32,
+    ),
+    height: singles.length ? bottom - 80 : graph.height,
+  }
 }
 
 export function translate(nodes, initial, dx, dy, released) {

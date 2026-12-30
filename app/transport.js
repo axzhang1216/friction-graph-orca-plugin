@@ -138,7 +138,28 @@ export async function loadAsset(img, file) {
     img.alt = file
   }
 }
+export function safeExternal(url) {
+  if (
+    typeof url !== 'string' ||
+    !/^(?:https?:\/\/|mailto:)[^\s\\]+$/i.test(url)
+  )
+    return false
+  try {
+    const parsed = new URL(url)
+    return parsed.protocol === 'mailto:' ? !!parsed.pathname : !!parsed.hostname
+  } catch {
+    return false
+  }
+}
+export async function openExternal(url) {
+  if (!safeExternal(url)) throw Error('Invalid URL')
+  if (frame) return frame.shell.openExternal({ url })
+  if (desktop) return desktop.openExternal(url)
+  window.open(url, '_blank', 'noopener,noreferrer')
+}
 export const transport = {
+  openExternal,
+  safeExternal,
   getLibraryOpen: () => request('getLibraryOpen'),
   setLibraryOpen: (open) => request('setLibraryOpen', { open }),
   listNotes,

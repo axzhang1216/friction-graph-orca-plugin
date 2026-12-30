@@ -41,6 +41,45 @@ function button(parent, text, fn, cls = '') {
   b.onclick = fn
   return b
 }
+// Some IMEs report only keyCode 229 at the edges of composition.
+let composing = null,
+  pendingRender = false,
+  replacement
+const ime = (e) => e.isComposing || e.keyCode === 229 || !!composing
+document.addEventListener(
+  'compositionstart',
+  (e) => {
+    composing = e.target
+    setSpace(false)
+    dismissSelection()
+    if (composing === raw) raw.classList.add('composing')
+  },
+  true,
+)
+document.addEventListener(
+  'compositionend',
+  (e) => {
+    composing = null
+    raw.classList.remove('composing')
+    const field = e.target
+    if (!editing && replacement) applyReplacement()
+    field.oninput?.()
+    if (document.activeElement !== field) field.onblur?.()
+    if (!editing && pendingRender) render()
+  },
+  true,
+)
+
+function applyReplacement() {
+  g = io.combine(replacement, g)
+  replacement = null
+  selected.clear()
+  edge = asset = null
+  if (!menu.contains(document.activeElement)) hide()
+  undo = []
+  redo = []
+  render()
+}
 let name,
   g = blank(),
   selected = new Set(),
@@ -88,7 +127,7 @@ const storage = autosave(
     uploads: uploads + retryUploads.length,
   }),
   () => {
-    if (editing) document.activeElement.blur()
+    if (editing && !composing) document.activeElement.blur()
   },
   (failed) => {
     unsaved = failed
@@ -137,7 +176,7 @@ function cancel() {
   raw.readOnly = false
 }
 async function openNote(key) {
-  if (uploads || retryUploads.length) return
+  if (composing || uploads || retryUploads.length) return
   if (io.editor && name && key !== name) {
     if (!(await flushNote())) return
     await io.openInEditor(key)
@@ -150,7 +189,8 @@ async function openNote(key) {
   }
   const before = storage.revision
   const data = await io.getNote(key)
-  if (storage.pending || storage.revision !== before || uploads) return
+  if (composing || storage.pending || storage.revision !== before || uploads)
+    return
   cancel()
   reset()
   audit = data.audit
@@ -177,9 +217,10 @@ async function openNote(key) {
   updateLibraryTitle()
   if (!library.hidden) await refreshLibrary()
   render()
-  if (!drawer.hidden && !io.embedded) raw.focus()
+  if (!composing && !drawer.hidden && !io.embedded) raw.focus()
 }
 function hide() {
+  if (composing && menu.contains(composing)) return
   menu.hidden = true
   menu.className = ''
   menu.replaceChildren()
@@ -195,6 +236,7 @@ function popup(px, py, cls = '') {
 async function picker() {
   hide()
   const list = await io.listNotes()
+  if (composing) return
   if (list === null) {
     add(menu, 'div', 'empty-vault', '未设置笔记目录')
     popup(16, 60)
@@ -224,8 +266,11 @@ async function picker() {
       })
     })
   }
-  input.oninput = filter
+  input.oninput = () => {
+    if (!composing) filter()
+  }
   input.onkeydown = (e) => {
+    if (ime(e)) return
     if (e.key === 'Enter') items.querySelector('button')?.click()
   }
   filter()
@@ -249,7 +294,14 @@ function lostWords({ start, end }) {
 }
 // Text is always inserted as text nodes. Offsets refer to the original
 // UTF-16 string, including delimiters omitted in reading mode.
-function inline(parent, text, base = 0, editing = false, spans = []) {
+function inline(
+  parent,
+  text,
+  base = 0,
+  editing = false,
+  spans = [],
+  literal = false,
+) {
   function piece(value, offset, cls = '', tag = 'span', target) {
     if (!value) return
     const start = base + offset,
@@ -275,30 +327,59 @@ function inline(parent, text, base = 0, editing = false, spans = []) {
         classes.join(' ').trim(),
         value.slice(pos - start, stop - start),
       )
-      if (target) bindWiki(el, target)
+      if (target && cls === 'wiki') bindWiki(el, target)
+      if (target && cls === 'wiki external') {
+        el.href = target
+        el.onclick = (e) => {
+          e.preventDefault()
+          e.stopPropagation()
+          io.openExternal(target).catch(() => {})
+        }
+      }
       el.dataset.start = pos
       el.dataset.end = stop
       pos = stop
     }
   }
+  if (literal) return piece(text, 0, 'code')
   const tokens =
-    /(!?\[\[[^\]\n]+\]\]|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\x60[^\x60\n]+\x60|#[\p{L}\p{N}_/-]+)/gu
+    /!?\[\[[^\]\n]+\]\]|\[[^\]\n]+\]\([^\s)]+\)|(?:https?:\/\/|mailto:)[^\s<>"\x60，。！？；、）]+|(\*{1,3}|_{1,3}|~~|==|\x60)[^\n]+?\1|#[\p{L}\p{N}_/-]+/giu
+  const formats = {
+    '*': ['slant', 'em'],
+    _: ['slant', 'em'],
+    '**': ['weight', 'strong'],
+    __: ['weight', 'strong'],
+    '***': ['weight slant', 'strong'],
+    ___: ['weight slant', 'strong'],
+    '~~': ['strike', 'del'],
+    '==': ['highlight', 'mark'],
+    '\x60': ['code', 'code'],
+  }
   let cursor = 0
   for (const m of text.matchAll(tokens)) {
-    const v = m[0],
-      i = m.index
+    const i = m.index,
+      delimiter = m[1]
+    let v = m[0]
     piece(text.slice(cursor, i), cursor)
-    const [a, b, cls, tag] = v.startsWith('!')
-      ? [3, 2, 'file']
-      : v.startsWith('[')
-        ? [2, 2, 'wiki']
-        : v.startsWith('#')
-          ? [0, 0, 'tag']
-          : v.startsWith('**')
-            ? [2, 2, 'weight', 'strong']
-            : v.startsWith('*')
-              ? [1, 1, 'slant', 'em']
-              : [1, 1, 'code', 'code']
+    if (/^(?:https?:|mailto:)/i.test(v)) v = v.replace(/[.,;:!?)\]]+$/, '')
+    const link = v.match(/^\[([^\]]+)\]\((.+)\)$/)
+    const [a, b, cls, tag] = delimiter
+      ? [delimiter.length, delimiter.length, ...formats[delimiter]]
+      : v.startsWith('!')
+        ? [3, 2, 'file']
+        : v.startsWith('[[')
+          ? [2, 2, 'wiki']
+          : v.startsWith('#')
+            ? [0, 0, 'tag']
+            : link
+              ? [1, link[2].length + 3, 'wiki external', 'a']
+              : [0, 0, 'wiki external', 'a']
+    const url = link?.[2] || v
+    if (cls === 'wiki external' && !io.safeExternal(url)) {
+      piece(v, i)
+      cursor = i + v.length
+      continue
+    }
     if (editing) piece(v.slice(0, a), i, 'md')
     const inner = v.slice(a, v.length - b)
     if (!editing && cls === 'wiki') {
@@ -311,13 +392,21 @@ function inline(parent, text, base = 0, editing = false, spans = []) {
         'span',
         target.trim(),
       )
-    } else piece(inner, i + a, cls, editing ? 'span' : tag)
+    } else
+      piece(
+        inner,
+        i + a,
+        cls,
+        editing ? 'span' : tag,
+        !editing && tag === 'a' ? url : null,
+      )
     if (editing && b) piece(v.slice(-b), i + v.length - b, 'md')
     cursor = i + v.length
   }
   piece(text.slice(cursor), cursor)
 }
 function paint(mark) {
+  if (composing === raw) return
   const reading = document.activeElement !== raw || raw.readOnly
   const changed = drawer.classList.contains('reading') !== reading
   const scroll = mirror.scrollTop
@@ -337,9 +426,33 @@ function paint(mark) {
     ...lost.flatMap(lostWords),
     ...(mark ? [{ ...mark, cls: 'hot' }] : []),
   ]
-  let start = 0
+  let start = 0,
+    fence = null
   for (const line of g.raw.split('\n')) {
-    const prefix = line.match(/^(?:#{1,6}|[-*>]|\d+\.)[ \t]+/)?.[0] || ''
+    const boundary = /^\s*\x60{3}/.test(line)
+    if (boundary || fence) {
+      if (reading) {
+        if (boundary) fence = fence ? null : add(add(mirror, 'pre'), 'code')
+        else {
+          const row = add(fence, 'div', 'line')
+          row.dataset.start = start
+          row.dataset.end = start + line.length
+          inline(row, line, start, false, spans, true)
+        }
+      } else {
+        if (boundary) fence = !fence
+        add(mirror, 'span', boundary ? 'md' : 'code', line)
+      }
+      start += line.length + 1
+      if (!reading && start <= g.raw.length) mirror.append('\n')
+      continue
+    }
+    const prefix =
+      line.match(
+        /^(?:#{1,6}|>|[ \t]*(?:[-*+]|\d+\.)(?:[ \t]+\[[ xX]\])?)[ \t]+/,
+      )?.[0] || ''
+    const task = prefix.match(/\[([ xX])\]/)
+    const rule = /^ *---+ *$/.test(line)
     const heading = prefix.startsWith('#')
     const quote = prefix.startsWith('>')
     const list = prefix && !heading && !quote
@@ -347,24 +460,46 @@ function paint(mark) {
     if (reading) {
       target = add(
         mirror,
-        heading ? 'h' + prefix.trim().length : quote ? 'blockquote' : 'div',
-        heading ? '' : 'line' + (list ? ' list' : ''),
+        rule
+          ? 'hr'
+          : heading
+            ? 'h' + prefix.trim().length
+            : quote
+              ? 'blockquote'
+              : 'div',
+        heading || rule ? '' : 'line' + (list && !task ? ' list' : ''),
       )
       target.dataset.start = start + prefix.length
       target.dataset.end = start + line.length
-      if (list) target.dataset.marker = /^\d/.test(prefix) ? prefix.trim() : '•'
+      if (task) {
+        const at = start + task.index + 1
+        const box = add(target, 'input')
+        box.type = 'checkbox'
+        box.checked = task[1] !== ' '
+        box.disabled = raw.readOnly
+        box.setAttribute('aria-label', line.slice(prefix.length))
+        box.onchange = () => {
+          if (raw.readOnly || composing) return
+          raw.setRangeText(box.checked ? 'x' : ' ', at, at + 1, 'preserve')
+          raw.oninput()
+        }
+      } else if (list)
+        target.dataset.marker = /^\d/.test(prefix.trim()) ? prefix.trim() : '•'
     } else if (prefix) add(mirror, 'span', 'md', prefix)
     const formats =
       !reading && heading
         ? [...spans, { start, end: start + line.length, cls: 'weight' }]
         : spans
-    inline(
-      target,
-      line.slice(prefix.length),
-      start + prefix.length,
-      !reading,
-      formats,
-    )
+    if (rule) {
+      if (!reading) add(mirror, 'span', 'md', line)
+    } else
+      inline(
+        target,
+        line.slice(prefix.length),
+        start + prefix.length,
+        !reading,
+        formats,
+      )
     start += line.length + 1
     if (!reading && start <= g.raw.length) mirror.append('\n')
   }
@@ -421,6 +556,7 @@ function editRect(offset) {
   }
 }
 function selectionChanged() {
+  if (composing) return
   clearTimeout(selectionTimer)
   extract.hidden = true
   if (request || !name || drawer.hidden) return
@@ -605,6 +741,83 @@ function makeNode() {
   follow([n])
 }
 
+function formatKey(e, input) {
+  const { value, selectionStart: a, selectionEnd: b } = input
+  const selected = value.slice(a, b)
+  const start = value.slice(0, a).lastIndexOf('\n') + 1
+  const line = value.slice(start).split('\n')[0]
+  const ctrl = e.ctrlKey || e.metaKey
+  const key = e.key.toLowerCase()
+  if (e.altKey || input.readOnly) return
+  function replace(from, to, text, left = from + text.length, right = left) {
+    e.preventDefault()
+    input.setSelectionRange(from, to)
+    // Native insertText keeps textarea undo history.
+    if (!document.execCommand(text ? 'insertText' : 'delete', false, text)) {
+      input.setRangeText(text, from, to)
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    }
+    input.setSelectionRange(left, right)
+    return true
+  }
+  const mark = ctrl
+    ? (e.shiftKey ? { x: '~~' } : { b: '**', i: '*', k: '[', e: '\x60' })[key]
+    : selected && ['*', '\x60', '['].includes(key) && key
+  if (mark) {
+    const end = mark === '[' ? (ctrl ? '](url)' : ']') : mark
+    const label = selected || (ctrl && key === 'k' ? '文字' : '')
+    const left = a + mark.length + (ctrl && key === 'k' ? label.length + 2 : 0)
+    return replace(
+      a,
+      b,
+      mark + label + end,
+      left,
+      left + (ctrl && key === 'k' ? 3 : label.length),
+    )
+  }
+  if (input !== raw) return
+  if (ctrl && !e.shiftKey && /^[123]$/.test(key)) {
+    const old = line.match(/^#{1,6} +/)?.[0] || ''
+    const heading = '#'.repeat(+key) + ' '
+    const next = heading === old ? '' : heading
+    const move = (pos) =>
+      Math.max(start + old.length, pos) + next.length - old.length
+    return replace(start, start + old.length, next, move(a), move(b))
+  }
+  if (ctrl || !['enter', 'tab'].includes(key)) return
+  const prefix = line.match(/^([ \t]*)([-*+>]|\d+\.)([ \t]+)(\[[ xX]\][ \t]+)?/)
+  if (!prefix) return
+  if (key === 'tab' && prefix[2] !== '>') {
+    const remove = e.shiftKey ? Math.min(prefix[1].length, 2) : 0
+    const indent = e.shiftKey ? '' : '  '
+    const delta = indent.length - remove
+    if (!delta) {
+      e.preventDefault()
+      return true
+    }
+    return replace(
+      start,
+      start + remove,
+      indent,
+      Math.max(start, a + delta),
+      Math.max(start, b + delta),
+    )
+  }
+  if (key !== 'enter' || e.shiftKey || selected || a < start + prefix[0].length)
+    return
+  if (!line.slice(prefix[0].length).trim())
+    return replace(start, start + line.length, '')
+  const marker = prefix[2].replace(/^\d+/, (n) => String(Number(n) + 1))
+  return replace(
+    a,
+    b,
+    '\n' + prefix[1] + marker + prefix[3] + (prefix[4] ? '[ ] ' : ''),
+  )
+}
+raw.onkeydown = (e) => {
+  if (ime(e)) return
+  if (formatKey(e, raw)) e.stopPropagation()
+}
 raw.onfocus = () => paint()
 raw.onblur = () => {
   dismissSelection()
@@ -615,6 +828,8 @@ raw.onscroll = () => {
   if (!drawer.classList.contains('reading')) mirror.scrollTop = raw.scrollTop
 }
 raw.oninput = () => {
+  if (composing) return
+  if (g.raw === raw.value) return paint()
   clearFocus()
   if (!storage.scheduled) history()
   cancel()
@@ -653,7 +868,8 @@ function offsetAt(e) {
     : +row.dataset.end
 }
 mirror.onpointerdown = (e) => {
-  if (e.button || raw.readOnly) return
+  if (composing || e.button || raw.readOnly || e.target.closest('a,input'))
+    return
   const offset = offsetAt(e)
   window.addEventListener(
     'pointerup',
@@ -1112,6 +1328,7 @@ function renderReview(focusIndex) {
     rowText(row, field)
     update()
     field.oninput = () => {
+      if (composing) return
       row.text = field.innerText.replace(/\n+$/, '')
       retoken(row)
       update()
@@ -1119,10 +1336,10 @@ function renderReview(focusIndex) {
       paint(row.source)
     }
     field.onblur = () => {
-      if (field.isConnected) rowText(row, field)
+      if (!composing && field.isConnected) rowText(row, field)
     }
     field.onkeydown = (e) => {
-      if (e.isComposing || e.key === 'Escape') return
+      if (ime(e) || e.key === 'Escape') return
       e.stopPropagation()
       if (e.key === 'Enter') {
         e.preventDefault()
@@ -1209,7 +1426,7 @@ function steps() {
   button(nav, '放弃', discard)
 }
 function split() {
-  if (busy || step || editing) return
+  if (composing || busy || step || editing) return
   const range = selectionRange()
   const n = document.activeElement !== raw && !range ? first() : null
   const source = range || n?.source
@@ -1360,7 +1577,7 @@ function discard() {
   cancel()
   reset()
   render()
-  if (!drawer.hidden) raw.focus()
+  if (!composing && !drawer.hidden) raw.focus()
 }
 function accept() {
   if (!preview) return
@@ -1404,6 +1621,11 @@ function transform() {
   world.className = z < 0.4 ? 'tiny' : z < 0.7 ? 'compact' : ''
 }
 function render() {
+  if (composing || editing) {
+    pendingRender = true
+    return
+  }
+  pendingRender = false
   effective = propagate(g)
   conflictFlags = conflicts(g, effective)
   transform()
@@ -1528,10 +1750,16 @@ function edit(n, fresh = false) {
   input.select()
   redraw()
   function finish(ok) {
-    if (editing !== n) return
+    if (composing || editing !== n) return
     editing = null
+    if (replacement) {
+      applyReplacement()
+      const updated = getNode(n.id)
+      fresh = !updated
+      n = updated || n
+    }
     const text = input.value.trim()
-    if (fresh) g.nodes.splice(g.nodes.indexOf(n), 1)
+    if (fresh && g.nodes.includes(n)) g.nodes.splice(g.nodes.indexOf(n), 1)
     if (ok && text) {
       if (!n.ghost) history()
       n.text = text
@@ -1547,8 +1775,10 @@ function edit(n, fresh = false) {
   }
   input.onblur = () => finish(true)
   input.onkeydown = (e) => {
+    if (ime(e)) return
     e.stopPropagation()
-    if (!e.isComposing && ['Enter', 'Escape'].includes(e.key) && !e.shiftKey) {
+    if (formatKey(e, input)) return
+    if (['Enter', 'Escape'].includes(e.key) && !e.shiftKey) {
       e.preventDefault()
       finish(e.key === 'Enter')
     }
@@ -1827,6 +2057,7 @@ document.addEventListener(
 )
 main.onpointerdown = (e) => {
   if (
+    composing ||
     pan ||
     e.button > 2 ||
     e.target.closest('nav,textarea,input,[contenteditable],#review,.state-bar')
@@ -1959,9 +2190,9 @@ main.onpointerdown = (e) => {
   )
 }
 main.ondblclick = (e) => {
-  if (space || pan) return
+  if (composing || space || pan) return
   if (request && !e.target.closest('.node.ghost')) return
-  if (e.target.closest('nav,.asset,textarea,button') || editing) return
+  if (e.target.closest('nav,.asset,textarea,button,.wiki') || editing) return
   const node = e.target.closest('.node')
   if (node) return edit(getNode(node.dataset.id))
   if (e.target.closest('.edge') || getEdge()) {
@@ -1976,6 +2207,7 @@ main.ondblclick = (e) => {
       change(() => (o.note = note))
     }
     input.onkeydown = (p) => {
+      if (ime(p)) return
       if (p.key === 'Enter') commit()
     }
     popup(e.clientX, e.clientY)
@@ -2287,7 +2519,7 @@ document.addEventListener('focusin', (e) => {
 })
 document.onkeydown = (e) => {
   if (
-    e.isComposing ||
+    ime(e) ||
     editing ||
     (library.contains(e.target) &&
       !((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'p'))
@@ -2423,13 +2655,14 @@ function updateLibraryTitle() {
   libraryButton.title = '笔记库 · ' + (name || '')
 }
 async function flushNote() {
+  if (composing) return false
   if (editing) document.activeElement.blur()
   await storage.drain()
   return !unsaved && !storage.pending && !uploads && !retryUploads.length
 }
 let operating = false
 async function operate(fn) {
-  if (operating) return
+  if (operating || composing) return
   operating = true
   document.body.inert = true
   statusLine.textContent = ''
@@ -2459,11 +2692,17 @@ function editName(row, old) {
   input.focus()
   input.select()
   input.onkeydown = (e) => {
-    if (e.isComposing) return
-    if (e.key === 'Escape') drawList()
+    if (ime(e)) return
+    if (e.key === 'Escape') {
+      input.blur()
+      drawList()
+    }
     if (e.key === 'Enter' && !input.disabled) {
       const value = input.value.trim() || '未命名-' + id()
-      if (old && (!input.value.trim() || value === old)) return drawList()
+      if (old && (!input.value.trim() || value === old)) {
+        input.blur()
+        return drawList()
+      }
       input.disabled = true
       operate(async () => {
         const result = old
@@ -2480,6 +2719,11 @@ function editName(row, old) {
   }
 }
 function drawList() {
+  if (
+    list.contains(composing) ||
+    list.querySelector('.note-name:focus:not(:disabled)')
+  )
+    return
   list.replaceChildren()
   const groups = new Map()
   for (const n of entries) {
@@ -2569,7 +2813,9 @@ async function initLibrary() {
   updateLibraryTitle()
   libraryButton.setAttribute('aria-expanded', 'false')
   search.insertAdjacentHTML('beforebegin', iconMarkup('search'))
-  search.oninput = drawList
+  search.oninput = () => {
+    if (!composing) drawList()
+  }
   $('#new-note').onclick = () => {
     drawList()
     const row = add(list, 'div', 'note-row')
@@ -2620,14 +2866,10 @@ async function start() {
       })
     io.onCommand(async (op, value) => {
       if (op === 'replace' && name) {
-        const data = io.combine(value, g)
-        g = data
-        reset()
-        undo = []
-        redo = []
-        render()
+        replacement = value
+        if (!composing && !editing) applyReplacement()
       }
-      if (op === 'picker') picker()
+      if (op === 'picker' && !composing) picker()
       if (op === 'sample' && !io.editor) openNote('sample')
       if (op === 'audit' && value === name) {
         audit = await io.currentAudit(name)

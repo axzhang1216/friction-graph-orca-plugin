@@ -1591,3 +1591,25 @@ body:not([data-orca], .desktop) #library {
   font-weight: 600;
   font-size: 15px;
 }
+
+input,
+textarea,
+[contenteditable] {
+  user-select: text;
+}
+#raw.composing {
+  color: var(--ink);
+}
+#drawer:has(#raw.composing) #mirror {
+  visibility: hidden;
+}
+.strike {
+  text-decoration: line-through;
+}
+.highlight {
+  background: var(--focus-ring);
+  color: inherit;
+}
+strong.slant {
+  font-style: italic;
+}
